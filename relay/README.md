@@ -27,6 +27,15 @@ Set the required variables below before starting the image. Use one relay proces
 
 For native Linux, use the pinned build helper described in [deployment](../docs/deployment.md), then run `node relay/dist/main.js` with absolute configuration paths. Build and container instructions are in [development](../docs/DEVELOPMENT.md).
 
+### Hosting platforms
+
+Some hosting platforms build the image from the repository with a builder that refuses `RUN --network=none`, pass secrets only as environment variables and mount the volume as root. For them, [docker/relay.platform.Dockerfile](../docker/relay.platform.Dockerfile) builds the same relay from the same pinned base images and lockfile, with network access in its build steps, and adds the deployment records (`/app/deployments/`) and the start adapter [scripts/start-platform.sh](scripts/start-platform.sh):
+
+- Set `RELAY_PRIVATE_KEY` to the key, as a secret variable of the platform. The adapter writes it to an owner-only file (in `/dev/shm` when it can, else in the temporary directory) and replaces itself, in the same process, with the relay, whose environment names that file (`RELAY_PRIVATE_KEY_FILE`, with `RELAY_PRIVATE_KEY_FILE_REMOVE=true`) instead of holding the key. The relay deletes the file once it has read the key. Core dumps are off.
+- Mount the persistent volume at `/data`: the adapter does not start without a mount there. Started as root, it hands `/data` to UID 1000 and runs the relay as UID/GID 1000 with no capabilities and `no-new-privileges`.
+- Point `RELAY_DEPLOYMENT_FILE` at the record of the deployment the relay serves (`/app/deployments/137.json`, `/app/deployments/137-e932cae.json` or `/app/deployments/80002.json`); on Polygon set `RELAY_TOKEN_PINS_FILE` to `/app/config/token-pins.polygon-137.json`.
+- Run one replica, without overlap between an old and a new deployment: two processes must never sign with the same key. `GET /healthz` serves as the platform's health check.
+
 ### Local stack
 
 ```sh
@@ -198,7 +207,7 @@ A sender (`request.from`) has at most one request queued or in flight, across to
 }
 ```
 
-`version` is the contract's EIP-712 domain version: a record without `"version": "3"` stops startup. The committed `contracts/deployments/137.json` and `contracts/deployments/80002.json` are the records of the GaslessTransfer deployments on Polygon and Amoy ([deployment](../docs/deployment.md)).
+`version` is the contract's EIP-712 domain version: a record without `"version": "3"` stops startup. The committed `contracts/deployments/137.json` and `contracts/deployments/80002.json` are the records of the GaslessTransfer deployments on Polygon and Amoy ([deployment](../docs/deployment.md)); `contracts/deployments/137-e932cae.json` is the record of the second Polygon deployment, built from commit `e932cae` ([Polygon deployment](../docs/operations/polygon-137-deployment.md#second-polygon-deployment)).
 
 The parser accepts the following:
 

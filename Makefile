@@ -118,7 +118,7 @@ verify-image:
 
 test-contained: verify-image
 	bash docker/test-contained.sh 'pnpm -r run typecheck && pnpm -r run test && pnpm --filter @nimiq/gasless-relay test:integration && cd relay && pnpm exec vitest run -c test/fault/vitest.config.ts'
-	bash docker/test-contained.sh 'cd relay && node --test scripts/backup-state.test.mjs scripts/collect-token-pins.test.mjs'
+	bash docker/test-contained.sh 'cd relay && node --test scripts/backup-state.test.mjs scripts/collect-token-pins.test.mjs scripts/start-platform.test.mjs'
 	bash docker/test-contained.sh 'cd contracts && forge fmt --check && forge test --summary'
 
 # Archive RPC reads only. Transactions are confined to local anvil; nothing is deployed to Polygon.

@@ -33,12 +33,14 @@ USDC and USDT0 are existing token contracts. `GaslessBase` and `TokenAuthLib` ar
 | Transaction | [0x5e1851e9598de5b08f62f73bcbaee5e0b6f5eb7733aebfd3f62db0ee02bda14d](https://polygonscan.com/tx/0x5e1851e9598de5b08f62f73bcbaee5e0b6f5eb7733aebfd3f62db0ee02bda14d) |
 | Block | [95,893,593](https://polygonscan.com/block/95893593) |
 | Deployer and initial owner | [0x682c578E5f07E6A742Fa5C681507c785d3f32256](https://polygonscan.com/address/0x682c578E5f07E6A742Fa5C681507c785d3f32256) |
-| Owner | [0x6465e47837DB340D8Ac465E2F58cD6c08b275965](https://polygonscan.com/address/0x6465e47837DB340D8Ac465E2F58cD6c08b275965) since block [96,722,258](https://polygonscan.com/block/96722258) |
+| Owner | [0x608311276392b84a0CbA08f428894d9ededEeF71](https://polygonscan.com/address/0x608311276392b84a0CbA08f428894d9ededEeF71) since block [98,749,077](https://polygonscan.com/block/98749077) |
 | Transfer EIP-712 domain | Name `Nimiq Gasless Transfer`, version `3`, chain ID `137`, verifying contract `0x5A3a650fCf35639153aA6bA9aa3e870DAED56199` |
 | Domain separator | `0x036cd5f7684d421a11ff62ffdd91308769a47e6fe620935caeba61c872d828de` |
 | Runtime keccak256 | `0x8637b384103bf3468d6509a3529f190ce34f9ac48f521f01f6a4daa6e2388b21` |
 
 Machine-readable record: [contracts/deployments/137.json](contracts/deployments/137.json). How to reproduce the deployed bytecode from this source: [Polygon deployment](docs/operations/polygon-137-deployment.md).
+
+A second GaslessTransfer is deployed at [0x7d049246587AB0f61C89482514e13cCE31AF89b3](https://polygonscan.com/address/0x7d049246587AB0f61C89482514e13cCE31AF89b3) (transaction [0xf9d28a67…0341](https://polygonscan.com/tx/0xf9d28a6730afcb37152410b4f0486931ec13bfdccdc6273335556d5250230341), block [98,752,478](https://polygonscan.com/block/98752478), owner [0x608311276392b84a0CbA08f428894d9ededEeF71](https://polygonscan.com/address/0x608311276392b84a0CbA08f428894d9ededEeF71)), built from commit `e932cae`: this source with the fixes of the audit's notes N-01 to N-05. Its transfer EIP-712 domain differs only in the verifying contract (domain separator `0x732e5ebd2f66f9d70f60324e39b4fe171891ce387f6a809fe38932a2ef9c3f90`). Record: [contracts/deployments/137-e932cae.json](contracts/deployments/137-e932cae.json); hashes and reproduction: [second Polygon deployment](docs/operations/polygon-137-deployment.md#second-polygon-deployment).
 
 ## Test deployment — Polygon Amoy
 
