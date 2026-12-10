@@ -1,0 +1,30 @@
+{
+  "chainId": 137,
+  "delegates": [
+    {
+      "name": "MetaMask EIP7702StatelessDeleGator",
+      "address": "0x63c0c19a282a1B52b07dD5a65b58948A07DAE32B",
+      "codeHash": "0x0a0b90e8b2bb4701283c0b44939f18a5292af9ab58e0f1f4a3413fdbdbebcc35"
+    },
+    {
+      "name": "eth-infinitism Simple7702Account",
+      "address": "0x4Cd241E8d1510e30b2076397afc7508Ae59C66c9",
+      "codeHash": "0x82c1e6c0f83d22eef579344e8eff26baf24db4dabe5408d681b00d0512bc3ec4"
+    },
+    {
+      "name": "Ambire AmbireAccount7702",
+      "address": "0x5A7FC11397E9a8AD41BF10bf13F22B0a63f96f6d",
+      "codeHash": "0x386e55cb86f9a31fdb7926ceab54847aa4542b7a0517216144a956982a21ade3"
+    },
+    {
+      "name": "Uniswap Calibur",
+      "address": "0x000000009B1D0aF20D8C6d0A44e162d11F9b8f00",
+      "codeHash": "0x7fa1bd2edb51499cb83a324acd9d0f35b31774cf8894e26fc13ac0474f4f57a4"
+    },
+    {
+      "name": "Fireblocks UniversalGaslessDelegate",
+      "address": "0x0000Fb7702036ff9f76044a501ac1aA74cbab16b",
+      "codeHash": "0x03b279c00c5f4dd991296cf2dc94aab0821528480de2f7644cf41971ee55bcec"
+    }
+  ]
+}

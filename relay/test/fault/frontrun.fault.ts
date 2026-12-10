@@ -168,7 +168,7 @@ describe('front-running after the broadcast (the call is in the mempool)', () =>
 });
 
 describe('EIP-7702 delegation after acceptance, before the broadcast', () => {
-    it('the checks before the broadcast refuse the USDC permit of a sender that has code now; the relay pays nothing', async () => {
+    it('the checks before the broadcast refuse the USDC permit of a sender that now has an unlisted delegate; the relay pays nothing', async () => {
         env = await startFaultEnv();
         const { stack, relay } = env;
         const user = anvilAccount(4);

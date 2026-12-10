@@ -62,6 +62,8 @@ export interface RelaySettings {
     /** Where the alert monitor posts its messages (RELAY_ALERT_WEBHOOK_URL); without it, alerts are only logged. */
     readonly alertSend?: AlertSend;
     readonly recipientDenylist: readonly Address[];
+    /** EIP-7702 delegates whose accounts may send USDC by permit (RELAY_EIP7702_DELEGATES_FILE); default none. */
+    readonly eip7702PermitDelegates?: readonly Address[];
     /** Transaction-manager settings; the policy fields (src/tx/settings.ts) take their defaults when absent. */
     readonly tx: TxManagerSettings & Partial<TxPolicySettings>;
     /** Include the transaction manager's liveness in /readyz (default true). */
@@ -148,7 +150,7 @@ export async function createRelay(deps: RelayDeps): Promise<Relay> {
     const { deployment, gasTable, chain, signer, store, priceSource, logger, settings } = deps;
     const clock = deps.clock ?? systemClock;
     const metrics = deps.metrics ?? createMetrics();
-    const ctx = buildRelayContext(deployment, signer.address, chain, settings.recipientDenylist);
+    const ctx = buildRelayContext(deployment, signer.address, chain, settings.recipientDenylist, settings.eip7702PermitDelegates);
     const registry = new OperationRegistry().register(transferOperation);
     const fees = new FeeEngine({
         chain,

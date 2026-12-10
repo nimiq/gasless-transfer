@@ -1,4 +1,4 @@
-import type { Address } from 'viem';
+import { getAddress, keccak256, type Address } from 'viem';
 import {
     LEGACY_NIMIQ_CONTRACTS_POLYGON,
     MAX_DEADLINE_SECONDS,
@@ -12,6 +12,7 @@ import type { InfoResponse } from '@nimiq/gasless-sdk/relay';
 import { readContractDomainSeparator, readDecimals, readTokenConfig, readTokenDomainSeparator } from './chain/reads.js';
 import type { ChainClient } from './chain/types.js';
 import type { Deployment } from './config.js';
+import type { Eip7702Delegate } from './eip7702Delegates.js';
 import { hashDomain } from './eip712.js';
 import type { Logger } from './logger.js';
 import type { RelayContext } from './operations/types.js';
@@ -145,11 +146,29 @@ export function buildDenylist(deployment: Deployment, extra: readonly Address[])
     );
 }
 
+/**
+ * Refuses to start unless every listed EIP-7702 delegate has exactly its reviewed code: an address typo or another
+ * chain's deployment must not widen the USDC permits the relay accepts.
+ */
+export async function verifyEip7702Delegates(chain: ChainClient, delegates: readonly Eip7702Delegate[], logger?: Logger): Promise<void> {
+    const problems: string[] = [];
+    for (const delegate of delegates) {
+        const code = await chain.getCode(delegate.address);
+        if (code === undefined || code === '0x') problems.push(`${delegate.name} ${delegate.address}: no code`);
+        else if (keccak256(code) !== delegate.codeHash) problems.push(`${delegate.name} ${delegate.address}: code differs from the reviewed code hash`);
+    }
+    if (problems.length > 0) throw new StartupError(`EIP-7702 delegate verification failed:\n - ${problems.join('\n - ')}`);
+    if (delegates.length > 0) {
+        logger?.info({ delegates: delegates.map((d) => `${d.name} ${d.address}`) }, 'USDC permits are relayed for EIP-7702 accounts of these delegates');
+    }
+}
+
 export function buildRelayContext(
     deployment: Deployment,
     relay: Address,
     chain: ChainClient,
     extraDenylist: readonly Address[] = [],
+    eip7702PermitDelegates: readonly Address[] = [],
 ): RelayContext {
     return {
         chainId: deployment.chainId,
@@ -158,12 +177,20 @@ export function buildRelayContext(
         deployBlock: deployment.deployBlock,
         tokens: new Map(deployment.tokens.map((t) => [t.address.toLowerCase(), t])),
         denylist: buildDenylist(deployment, extraDenylist),
+        eip7702PermitDelegates: new Set(eip7702PermitDelegates.map((a) => a.toLowerCase())),
         policy: { minDeadlineSeconds: MIN_DEADLINE_SECONDS, maxDeadlineSeconds: MAX_DEADLINE_SECONDS },
         chain,
     };
 }
 
-export function buildInfo(ctx: RelayContext, deployment: Deployment): InfoResponse {
+/**
+ * GET /v1/info: the SDK's InfoResponse, and in `policy` the delegates of RELAY_EIP7702_DELEGATES_FILE, so that a wallet
+ * can warn an EIP-7702 account before it signs a USDC permit. The SDK reads only the fields it knows.
+ */
+export function buildInfo(
+    ctx: RelayContext,
+    deployment: Deployment,
+): InfoResponse & { readonly policy: { readonly eip7702PermitDelegates: readonly Address[] } } {
     return {
         version: RELAY_VERSION,
         chainId: ctx.chainId,
@@ -180,6 +207,7 @@ export function buildInfo(ctx: RelayContext, deployment: Deployment): InfoRespon
             minDeadlineSeconds: MIN_DEADLINE_SECONDS,
             maxDeadlineSeconds: MAX_DEADLINE_SECONDS,
             quoteTtlSeconds: QUOTE_TTL_SECONDS,
+            eip7702PermitDelegates: [...ctx.eip7702PermitDelegates].map((a) => getAddress(a)),
         },
     };
 }

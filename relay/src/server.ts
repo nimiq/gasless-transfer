@@ -18,6 +18,7 @@ import {
     type Deployment,
     type RelayConfig,
 } from './config.js';
+import { loadEip7702Delegates } from './eip7702Delegates.js';
 import type { Logger } from './logger.js';
 import { createMetrics } from './metrics.js';
 import { webhookSender } from './ops/alertMonitor.js';
@@ -25,7 +26,7 @@ import { historyWindowOf, verifyRpcHistory } from './ops/rpcHistory.js';
 import { RpcUsage } from './ops/rpcUsage.js';
 import { loadTokenImplementationPins } from './ops/tokenImplementationMonitor.js';
 import { createPriceSource, createRelay, type Relay } from './relay.js';
-import { verifyDeployment } from './startup.js';
+import { verifyDeployment, verifyEip7702Delegates } from './startup.js';
 import { SqliteStore } from './store/sqliteStore.js';
 
 export interface RelayServer {
@@ -92,6 +93,7 @@ export async function startServer(config: RelayConfig, logger: Logger): Promise<
         throw new Error('RELAY_TOKEN_PINS_FILE with reviewed token implementation pins is required on Polygon mainnet');
     }
     const tokenImplementationPins = config.tokenPinsFile ? loadTokenImplementationPins(config.tokenPinsFile, deployment) : undefined;
+    const eip7702Delegates = config.eip7702DelegatesFile ? loadEip7702Delegates(config.eip7702DelegatesFile, deployment.chainId) : [];
     const gasTable = loadGasTableFile(config.gasTableFile);
     checkGasTableCoverage(gasTable, deployment);
     if (gasTable.source === 'placeholder') {
@@ -103,6 +105,7 @@ export async function startServer(config: RelayConfig, logger: Logger): Promise<
     const chain = createViemChainClient({ rpcUrls: config.rpcUrls, timeoutMs: config.rpcTimeoutMs, onRequest: (event) => rpcUsage.record(event) });
     // A token whose EIP-712 domain changed on-chain does not stop startup: the relay starts degraded.
     const verified = await verifyDeployment(chain, deployment, logger);
+    await verifyEip7702Delegates(chain, eip7702Delegates, logger);
     // Every RPC must serve the state of the blocks the search for the use of an intent nonce reads.
     const rpcHistory = await verifyRpcHistory(chain, deployment.gaslessTransfer, deployment.deployBlock, historyWindowOf(deployment.chainId, config.tx), logger);
 
@@ -147,6 +150,7 @@ export async function startServer(config: RelayConfig, logger: Logger): Promise<
                 alertPolBalanceWei: config.alertPolBalanceWei,
                 ...(config.alertWebhookUrl ? { alertSend: webhookSender(config.alertWebhookUrl) } : {}),
                 recipientDenylist: config.recipientDenylist,
+                eip7702PermitDelegates: eip7702Delegates.map((d) => d.address),
                 tx: config.tx,
                 readinessCacheMs: config.readinessCacheMs,
                 httpLimits: config.http,

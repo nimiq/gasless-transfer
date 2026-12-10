@@ -7,6 +7,7 @@ import type { BlockInfo, BroadcastOutcome, ChainClient, ReceiptInfo } from '../c
 import { monotonicMs, nowSeconds, type Clock } from '../clock.js';
 import type { TxManagerSettings } from '../config.js';
 import { hashDomain } from '../eip712.js';
+import { usdcPermitRefusal } from '../eip7702Delegates.js';
 import { RelayError } from '../errors.js';
 import type { FeeEngine } from '../fees/feeEngine.js';
 import { PriceUnavailableError, type PriceReading, type PriceSource } from '../fees/priceSource.js';
@@ -2497,19 +2498,15 @@ export class TxManager {
             };
         }
         this.revertSeen.delete(request.id);
-        const hasCode = await this.usdcPermitSenderHasCode(request);
-        if (hasCode === undefined) return this.chainReadFailed();
-        if (hasCode) {
-            return {
-                kind: 'fail',
-                final: {
-                    status: 'failed',
-                    error: {
-                        code: 'invalid_token_authorization',
-                        message: 'The sender has code now (e.g. an EIP-7702 delegation); USDC permits from accounts with code are not relayed',
-                    },
-                },
-            };
+        let refusal: string | undefined;
+        try {
+            refusal = await this.usdcPermitSenderRefusal(request, head.number);
+        } catch (err) {
+            this.deps.logger.warn({ err, requestId: request.id }, 'could not read the sender code; will retry');
+            return this.chainReadFailed();
+        }
+        if (refusal !== undefined) {
+            return { kind: 'fail', final: { status: 'failed', error: { code: 'invalid_token_authorization', message: refusal } } };
         }
         return { kind: 'ok', call: simulation.call };
     }
@@ -2599,21 +2596,17 @@ export class TxManager {
     }
 
     /**
-     * USDC verifies permits of accounts with code through ERC-1271 (EIP-7702 delegations), where a
-     * delegate can burn the relay's gas. The pipeline refuses such senders; this re-checks before every broadcast.
-     * undefined if the code cannot be read.
+     * Why the USDC permit of `request` must not be sent, or undefined (usdcPermitRefusal). USDC verifies permits of
+     * accounts with code through ERC-1271, where an EIP-7702 delegate that is not on the reviewed list could burn the
+     * relay's gas. The pipeline refuses such senders at acceptance; this re-checks before every broadcast, since the
+     * sender can delegate in between. The code is read at the block of the simulation: a read at `latest` can be
+     * answered by a node behind that block, which does not show the delegation yet. Throws if the code cannot be read.
      */
-    private async usdcPermitSenderHasCode(request: RequestRecord): Promise<boolean | undefined> {
-        const { ctx, logger } = this.deps;
-        if (request.authMode !== 'permit' || request.token === null) return false;
-        if (ctx.tokens.get(request.token.toLowerCase())?.kind !== 'usdc') return false;
-        try {
-            const code = await ctx.chain.getCode(request.signer);
-            return code !== undefined && code !== '0x';
-        } catch (err) {
-            logger.warn({ err, requestId: request.id }, 'could not read the sender code; will retry');
-            return undefined;
-        }
+    private async usdcPermitSenderRefusal(request: RequestRecord, blockNumber: bigint): Promise<string | undefined> {
+        const { ctx } = this.deps;
+        if (request.authMode !== 'permit' || request.token === null) return undefined;
+        if (ctx.tokens.get(request.token.toLowerCase())?.kind !== 'usdc') return undefined;
+        return usdcPermitRefusal(await ctx.chain.getCode(request.signer, blockNumber), ctx.eip7702PermitDelegates);
     }
 
     private async simulate(request: RequestRecord, blockNumber: bigint): Promise<Simulation> {

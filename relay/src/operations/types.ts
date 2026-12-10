@@ -38,6 +38,8 @@ export interface RelayContext {
     readonly tokens: ReadonlyMap<string, TokenSettings>;
     /** D11 recipient denylist, lowercase addresses. */
     readonly denylist: ReadonlySet<string>;
+    /** EIP-7702 delegates whose accounts may send USDC by permit, lowercase addresses (eip7702Delegates.ts). */
+    readonly eip7702PermitDelegates: ReadonlySet<string>;
     readonly policy: { readonly minDeadlineSeconds: number; readonly maxDeadlineSeconds: number };
     readonly chain: ChainClient;
 }

@@ -149,6 +149,8 @@ export interface RelayConfig {
     /** Interval of the token DOMAIN_SEPARATOR() check; 0 = off. */
     readonly tokenDomainCheckMs: number;
     readonly tokenPinsFile?: string | undefined;
+    /** RELAY_EIP7702_DELEGATES_FILE: reviewed EIP-7702 delegates whose USDC permits are relayed (eip7702Delegates.ts). */
+    readonly eip7702DelegatesFile?: string | undefined;
     readonly rpcUrls: readonly string[];
     readonly rpcTimeoutMs: number;
     /** Interval of the "rpc usage" log line; 0 = off. */
@@ -387,6 +389,7 @@ export function loadConfig(processEnv: Env): RelayConfig {
         readinessCacheMs: integer(env, 'RELAY_READINESS_CACHE_MS', DEFAULT_READINESS_CACHE_MS, 0, 60_000),
         tokenDomainCheckMs: integer(env, 'RELAY_TOKEN_DOMAIN_CHECK_SECONDS', 60, 0, 86_400) * 1000,
         tokenPinsFile: raw(env, 'RELAY_TOKEN_PINS_FILE'),
+        eip7702DelegatesFile: raw(env, 'RELAY_EIP7702_DELEGATES_FILE'),
         rpcUrls,
         rpcTimeoutMs: integer(env, 'RELAY_RPC_TIMEOUT_MS', 5000, 100, 120_000),
         rpcUsageLogMs: integer(env, 'RELAY_RPC_USAGE_LOG_SECONDS', 300, 0, 86_400) * 1000,
@@ -622,7 +625,7 @@ const ALLOWED_MODES: Readonly<Record<'USDC' | 'USDT0', readonly AuthModeName[]>>
     USDT0: ['permit', 'metaTxApprove', 'none'],
 };
 
-function formatIssues(error: z.ZodError): string {
+export function formatIssues(error: z.ZodError): string {
     return error.issues
         .slice(0, 5)
         .map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`)
@@ -686,7 +689,7 @@ export function parseDeployment(json: unknown): Deployment {
     return { chainId: d.chainId, gaslessTransfer: d.gaslessTransfer, deployBlock: d.deployBlock, tokens };
 }
 
-function readJsonFile(path: string, what: string): unknown {
+export function readJsonFile(path: string, what: string): unknown {
     let text: string;
     try {
         text = readFileSync(path, 'utf8');

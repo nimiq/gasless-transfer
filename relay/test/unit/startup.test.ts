@@ -1,9 +1,9 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { getAddress } from 'viem';
+import { getAddress, keccak256, type Hex } from 'viem';
 import { LEGACY_NIMIQ_CONTRACTS_POLYGON, POLYGON_USDC } from '@nimiq/gasless-sdk/core';
 import { parseDeployment, type Deployment } from '../../src/config.js';
 import { hashDomain } from '../../src/eip712.js';
-import { buildDenylist, buildInfo, buildRelayContext, verifyDeployment, StartupError } from '../../src/startup.js';
+import { buildDenylist, buildInfo, buildRelayContext, verifyDeployment, verifyEip7702Delegates, StartupError } from '../../src/startup.js';
 import { FakeChain } from '../helpers/fakeChain.js';
 import { CONTRACT, START_TIME, USDC, USDT0, captureLogger, deploymentJson, testDeployment } from '../helpers/harness.js';
 import { OTHER_ADDRESS, RELAY_ADDRESS } from '../helpers/keys.js';
@@ -158,5 +158,31 @@ describe('context and info', () => {
             ['USDT0', ['address', 'authModes', 'decimals', 'symbol', 'tokenDomain']],
         ]);
         expect(info.contracts.transfer.domain).toMatchObject({ name: 'Nimiq Gasless Transfer', version: '3', chainId: 137, verifyingContract: CONTRACT });
+        expect(info.policy.eip7702PermitDelegates).toEqual([]);
+    });
+
+    it('context and info carry the EIP-7702 delegates whose USDC permits are relayed', () => {
+        const delegate = getAddress(`0x${'ab'.repeat(20)}`);
+        const ctx = buildRelayContext(deployment, RELAY_ADDRESS, chain, [], [delegate]);
+        expect([...ctx.eip7702PermitDelegates]).toEqual([delegate.toLowerCase()]);
+        expect(buildInfo(ctx, deployment).policy.eip7702PermitDelegates).toEqual([delegate]);
+    });
+});
+
+describe('EIP-7702 delegate verification', () => {
+    const code: Hex = '0x60806040';
+    const delegate = { name: 'Test delegate', address: getAddress(`0x${'ab'.repeat(20)}`), codeHash: keccak256(code) };
+
+    it('accepts a delegate with exactly its reviewed code, and an empty list', async () => {
+        chain.codes.set(delegate.address.toLowerCase(), code);
+        await expect(verifyEip7702Delegates(chain, [delegate])).resolves.toBeUndefined();
+        await expect(verifyEip7702Delegates(chain, [])).resolves.toBeUndefined();
+    });
+
+    it('refuses to start for a delegate without code or with other code', async () => {
+        await expect(verifyEip7702Delegates(chain, [delegate])).rejects.toThrow(/Test delegate .*: no code/);
+        chain.codes.set(delegate.address.toLowerCase(), '0x60806041');
+        await expect(verifyEip7702Delegates(chain, [delegate])).rejects.toThrow(StartupError);
+        await expect(verifyEip7702Delegates(chain, [delegate])).rejects.toThrow(/differs from the reviewed code hash/);
     });
 });

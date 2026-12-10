@@ -2,7 +2,7 @@
 // outcomes until finality, the checks before a call leaves the relay, the per-request spend cap, success by the
 // relay's own receipt, retention, health() and the queue. relay/docs/transaction-lifecycle.md describes the rules.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { encodeErrorResult, keccak256, parseTransaction, toHex, type Hex } from 'viem';
+import { encodeErrorResult, getAddress, keccak256, parseTransaction, toHex, type Address, type Hex } from 'viem';
 import { gaslessTransferAbi } from '@nimiq/gasless-sdk/core';
 import { createLocalSigner } from '../../src/chain/signer.js';
 import type { ReadContractCall } from '../../src/chain/types.js';
@@ -348,16 +348,46 @@ describe('checks before a call leaves the relay', () => {
         expect(h.chain.broadcasts).toHaveLength(0);
     });
 
-    it('a USDC permit whose sender has code by the time of the broadcast fails before any transaction', async () => {
+    it('a USDC permit whose sender has an unlisted EIP-7702 delegate by the time of the broadcast fails before any transaction', async () => {
         const t = await queue({ token: USDC, mode: 'permit' });
-        h.chain.codes.set(USER_ADDRESS.toLowerCase(), `0xef0100${'ab'.repeat(20)}`); // an EIP-7702 delegation
+        h.chain.codes.set(USER_ADDRESS.toLowerCase(), `0xef0100${'ab'.repeat(20)}`);
+        const codeReadAt: Array<bigint | undefined> = [];
+        const getCode = h.chain.getCode.bind(h.chain);
+        h.chain.getCode = (address: Address, blockNumber?: bigint) => {
+            codeReadAt.push(blockNumber);
+            return getCode(address);
+        };
         await tick();
         expect(state(t.id)).toMatchObject({ status: 'failed', error: { code: 'invalid_token_authorization' } });
+        expect(state(t.id).error?.message).toMatch(/^This address is a smart account \(EIP-7702 delegation to 0x/);
+        // The code is read at the block the simulation ran on: a node behind it must not answer with older code.
+        expect(codeReadAt).toEqual([h.chain.head.number]);
         expect(h.chain.broadcasts).toHaveLength(0);
         expect(h.store.getNextNonce()).toBe(0);
     });
 
-    it('a USDC permit in flight whose sender gets code is cancelled at the next check', async () => {
+    it('the refusal is whole within the 300 characters the SDK keeps, also when the delegate made the simulation revert', async () => {
+        const t = await queue({ token: USDC, mode: 'permit' });
+        h.chain.codes.set(USER_ADDRESS.toLowerCase(), `0xef0100${'ab'.repeat(20)}`);
+        h.chain.simulate = revertWith('InsufficientAllowance', [0n, 1_010_000n]);
+        await tick();
+        const message = state(t.id).error?.message ?? '';
+        expect(message).toMatch(/^The token authorization is no longer valid on-chain: This address is a smart account/);
+        expect(message.slice(0, 300)).toContain('then try again.');
+    });
+
+    it('a USDC permit whose sender delegates to a listed delegate before the broadcast is sent', async () => {
+        const delegate = getAddress(`0x${'ab'.repeat(20)}`);
+        await h.close();
+        h = await createHarness({ settings: { eip7702PermitDelegates: [delegate] } });
+        await h.relay.txManager.recover();
+        const t = await queue({ token: USDC, mode: 'permit' });
+        h.chain.codes.set(USER_ADDRESS.toLowerCase(), `0xef0100${delegate.slice(2)}`);
+        await tick();
+        expect(state(t.id).status).toBe('submitted');
+    });
+
+    it('a USDC permit in flight whose sender gets an unlisted EIP-7702 delegate is cancelled at the next check', async () => {
         const t = await queue({ token: USDC, mode: 'permit' });
         await tick();
         h.chain.includeFilter = () => false;

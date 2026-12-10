@@ -63,7 +63,7 @@ describe('GET /v1/info', () => {
                     tokenDomain: POLYGON_USDT0.domain,
                 },
             ],
-            policy: { minDeadlineSeconds: 60, maxDeadlineSeconds: 7200, quoteTtlSeconds: 120 },
+            policy: { minDeadlineSeconds: 60, maxDeadlineSeconds: 7200, quoteTtlSeconds: 120, eip7702PermitDelegates: [] },
         });
     });
 });

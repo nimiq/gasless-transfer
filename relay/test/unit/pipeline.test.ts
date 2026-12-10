@@ -640,13 +640,29 @@ describe('step 7: token authorization', () => {
         expect((await submit(body)).statusCode).toBe(202);
     });
 
-    it('USDC permit from an account with code (EIP-7702) fails closed', async () => {
-        h.chain.codes.set(USER_ADDRESS.toLowerCase(), `0xef0100${'12'.repeat(20)}`);
+    it('USDC permit from an EIP-7702 account of an unlisted delegate fails closed and names the delegate', async () => {
+        const delegate = getAddress(`0x${'12'.repeat(20)}`);
+        h.chain.codes.set(USER_ADDRESS.toLowerCase(), `0xef0100${delegate.slice(2)}`);
         const err = await expectCode((await transfer()).body, 'invalid_token_authorization');
-        expect(err.message).toContain('none');
+        expect(err.message).toContain(`smart account (EIP-7702 delegation to ${delegate})`);
+        expect(err.message).toContain('Remove the delegation');
         // NONE mode still works (the intent signature is plain ECDSA).
         h.chain.setAllowance(USDC, USER_ADDRESS, CONTRACT, 10n ** 12n);
         expect((await submit((await transfer({ mode: 'none' })).body)).statusCode).toBe(202);
+    });
+
+    it('USDC permit from an EIP-7702 account of a listed delegate is accepted', async () => {
+        const delegate = getAddress(`0x${'12'.repeat(20)}`);
+        await h.close();
+        h = await createHarness({ settings: { eip7702PermitDelegates: [delegate] } });
+        h.chain.codes.set(USER_ADDRESS.toLowerCase(), `0xef0100${delegate.slice(2).toLowerCase()}`);
+        expect((await submit((await transfer()).body)).statusCode).toBe(202);
+    });
+
+    it('USDC permit from a contract (code that is no EIP-7702 delegation) fails closed', async () => {
+        h.chain.codes.set(USER_ADDRESS.toLowerCase(), '0x6080604052');
+        const err = await expectCode((await transfer()).body, 'invalid_token_authorization');
+        expect(err.message).toContain('contract');
     });
 
     it('insufficient_allowance in NONE mode, exact allowance accepted', async () => {

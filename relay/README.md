@@ -33,7 +33,7 @@ Some hosting platforms build the image from the repository with a builder that r
 
 - Set `RELAY_PRIVATE_KEY` to the key, as a secret variable of the platform. The adapter writes it to an owner-only file (in `/dev/shm` when it can, else in the temporary directory) and replaces itself, in the same process, with the relay, whose environment names that file (`RELAY_PRIVATE_KEY_FILE`, with `RELAY_PRIVATE_KEY_FILE_REMOVE=true`) instead of holding the key. The relay deletes the file once it has read the key. Core dumps are off.
 - Mount the persistent volume at `/data`: the adapter does not start without a mount there. Started as root, it hands `/data` to UID 1000 and runs the relay as UID/GID 1000 with no capabilities and `no-new-privileges`.
-- Point `RELAY_DEPLOYMENT_FILE` at the record of the deployment the relay serves (`/app/deployments/137.json`, `/app/deployments/137-e932cae.json` or `/app/deployments/80002.json`); on Polygon set `RELAY_TOKEN_PINS_FILE` to `/app/config/token-pins.polygon-137.json`.
+- Point `RELAY_DEPLOYMENT_FILE` at the record of the deployment the relay serves (`/app/deployments/137.json`, `/app/deployments/137-e932cae.json` or `/app/deployments/80002.json`); on Polygon set `RELAY_TOKEN_PINS_FILE` to `/app/config/token-pins.polygon-137.json` and, to relay USDC permits of EIP-7702 accounts of the reviewed delegates, `RELAY_EIP7702_DELEGATES_FILE` to `/app/config/eip7702-delegates.polygon-137.json`.
 - Run one replica, without overlap between an old and a new deployment: two processes must never sign with the same key. `GET /healthz` serves as the platform's health check.
 
 ### Local stack
@@ -78,6 +78,7 @@ A `RELAY_` variable that is set but that the relay does not use (a misspelt or u
 | `RELAY_PRIVATE_KEY_FILE_REMOVE` | `false` | `true` or `false` | `true` deletes `RELAY_PRIVATE_KEY_FILE` as soon as startup has read the key; from then on the key exists only in the relay's memory. A file whose content startup refuses is deleted as well, and so is the file of a start that stops at a configuration error. Only for a temporary copy of the key; never for the only copy. If the file cannot be deleted (a Docker secret is mounted read-only), startup stops. |
 | `RELAY_DB_PATH` | `data/relay.sqlite` | | SQLite database file (image: `/data/relay.sqlite`). The directory is created if missing. Put it on a persistent volume. |
 | `RELAY_GAS_TABLE_FILE` | `config/gasTable.json` | | Gas table (see [Gas table](#gas-table)), relative to the working directory (image: `/app/config/gasTable.json`). |
+| `RELAY_EIP7702_DELEGATES_FILE` | *(unset)* | | Reviewed EIP-7702 delegates whose accounts may send USDC by permit (see [EIP-7702 delegates](#eip-7702-delegates)); unset, no delegate is listed. For Polygon the image holds `/app/config/eip7702-delegates.polygon-137.json`. |
 | `RELAY_RPC_TIMEOUT_MS` | `5000` | 100–120000 | Timeout per RPC request, from sending it until the whole answer is read. |
 | `RELAY_RPC_USAGE_LOG_SECONDS` | `300` | 0–86400 | Interval of the `rpc usage` log line (see [Metrics and alerts](#metrics-and-alerts)); `0` disables it. |
 | `RELAY_RPC_HISTORY_CHECK_SECONDS` | `600` | 0–86400 | Interval of the check that every RPC serves the state of older blocks (see [RPC history](#rpc-history)); `0` checks at startup only. |
@@ -237,6 +238,7 @@ Before it serves anything, the relay compares the deployment file with the chain
   - `decimals()` matches.
   - The contract's `tokenConfig(token)` matches `authModes`.
 - On chain 137, every token must also match the SDK pins (address, symbol, domain, modes).
+- Every delegate of `RELAY_EIP7702_DELEGATES_FILE` has exactly its reviewed code (see [EIP-7702 delegates](#eip-7702-delegates)).
 - Every RPC serves the state of the history window (see [RPC history](#rpc-history)).
 
 A token-domain mismatch starts the relay in a degraded state: that token's permit and meta-transaction modes are refused, while existing-allowance mode and other tokens remain available. The token-domain monitor starts from these readings (see [Monitors](#token-domain-monitoring)).
@@ -244,6 +246,22 @@ A token-domain mismatch starts the relay in a degraded state: that token's permi
 The contract's owner can change a token's configuration (`setTokenConfig`: its modes, or removing the token). The relay reads it only at startup. After a change, update the deployment file (and, on chain 137, the SDK pins) and restart; the old file stops startup. Until then the running relay keeps accepting the old modes: a request for a removed token or mode fails its simulation (`simulation_failed` at submission, `unsupported_token` or `unsupported_auth_mode` before the broadcast) and costs the relay nothing; one already broadcast reverts. On-chain such a refusal is not final: a later change that adds the token or mode again makes the signed request executable again until its deadline.
 
 The relay and the SDK serve only the 6-decimal USD stablecoins USDC and USDT0: the deployment parser accepts no other symbol or `decimals`, and the fee engine prices a fee token as 1 USD. Any other token the owner adds on-chain needs relay and SDK changes (decimals, a price source for the token, `MIN_FEE` and the fee granularity) before it can be served.
+
+### EIP-7702 delegates
+
+USDC checks the permit of an account with code through the account's ERC-1271 `isValidSignature`, so for an EIP-7702 account the answer comes from its delegate's code. A delegate that answers differently at the broadcast than in the relay's simulation burns the relay's gas, so USDC permits from accounts with code are refused (`invalid_token_authorization`, at submission and again before every broadcast, there at the simulated block), except for EIP-7702 accounts whose delegate is listed in `RELAY_EIP7702_DELEGATES_FILE`. Without the variable no delegate is listed. USDT0 checks its permits and meta-transactions with `ecrecover` and needs no list; existing-allowance mode needs no signature check.
+
+A delegate goes on the list only after review of its code. For a plain 65-byte ECDSA signature, its `isValidSignature` must answer from the hash, the signature and the account's address alone: it accepts the account's own key and reads no storage, block, time, gas, caller or other contract. Its code must not be upgradeable. The committed [eip7702-delegates.polygon-137.json](config/eip7702-delegates.polygon-137.json) lists such delegates:
+
+```json
+{ "chainId": 137, "delegates": [{ "name": "…", "address": "0x…", "codeHash": "0x…" }] }
+```
+
+- `name` (up to 100 characters) appears only in logs and startup errors.
+- `address` must be EIP-55 checksummed.
+- `codeHash` is the keccak256 of the delegate's runtime code (`eth_getCode`).
+
+A file lists up to 64 delegates. Another chain, an unknown key or a duplicate stops startup, and so does a delegate whose code on the chain has another hash. `GET /v1/info` lists the delegates as `policy.eip7702PermitDelegates`, so that a wallet can warn an EIP-7702 account before it signs a USDC permit. A sender who re-delegates after the relay's last check can still make the call revert at the relay's cost; each attempt costs the sender a transaction.
 
 ### Gas table
 
@@ -287,7 +305,7 @@ The wire types are in `sdk/src/relay/types.ts`. Integers are canonical decimal s
 
 | Route | Description |
 |---|---|
-| `GET /v1/info` | Chain id, relay address (clients put it into `request.relay`), contract domain (version `"3"`) and token domains, auth modes, and deadline and quote policy. |
+| `GET /v1/info` | Chain id, relay address (clients put it into `request.relay`), contract domain (version `"3"`) and token domains, auth modes, deadline and quote policy, and the [EIP-7702 delegates](#eip-7702-delegates) whose USDC permits are relayed. |
 | `GET /v1/fee?operation=transfer&token=<address>&authMode=<mode>` | Fee quote: `fee` (a multiple of 0.01, with no upper bound, see [Fees](#fees)), `gasUnits`, `gasPrice`, `polUsd`, `issuedAt`/`expiresAt` (120 s, a hint only) and `quoteId`. Returns 503 `unavailable` when the chain is unreachable. Returns 400 `unsupported_auth_mode` for `permit` and `metaTxApprove` of a token whose EIP-712 domain changed on-chain (see [Monitors](#token-domain-monitoring)). |
 | `POST /v1/transfer` | Body `{request, signature, authorization, quoteId?}`. `request.nonce` is the sender's intent nonce as a decimal string; the signature covers the request and the token authorization (mode `none`: `v`, `r` and `s` zero). Returns 202 `{id, status: "queued"}`. An identical re-post returns 200 with the current status. A nonce below the sender's next one returns 409 `nonce_used`, one above it 409 `nonce_too_high`; at the next nonce, another pending request with different content returns 409 `conflict`. 409 `sender_busy`, 409 `nonce_too_high`, 429 `rate_limited` and 503 `unavailable` are retryable, and nothing was stored for them (see [Validation pipeline](#validation-pipeline)); after a network error, re-post the same body: the answer is the stored state if the first post was accepted. `id` is the EIP-712 digest of the request at its nonce with its token authorization, which equals the contract's `hashTransfer(r, nonce, auth)`. |
 | `GET /v1/requests/:id` | `{id, operation, status, request, authHash, transactions, txHash, blockNumber, error}`. `authHash` is `hashStruct(TokenAuth)` of the request's token authorization: with `request` it hashes to `id`, without revealing the token signature. `status` is `queued`, `submitted`, `mined`, `confirmed`, `failed` or `expired`. `txHash` is the included transaction, also after a speed-up. The id is accepted in any hex case. |

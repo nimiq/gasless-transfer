@@ -22,6 +22,7 @@ import {
     readUsdt0MetaNonce,
 } from '../chain/reads.js';
 import { hashSdkTypedData, isCanonicalEcdsa, recoverCanonical, splitSignature65 } from '../eip712.js';
+import { usdcPermitRefusal } from '../eip7702Delegates.js';
 import { RelayError } from '../errors.js';
 import { MAX_UINT256, sameAddress } from '../util/validation.js';
 import { zAddress, zAuthorization, zQuoteId, zSignatureHex, zUint256 } from './schemas.js';
@@ -228,10 +229,10 @@ export const transferOperation: OperationDefinition<TransferSubmission> = {
                     readPermitNonce(ctx.chain, token.address, from),
                     token.kind === 'usdc' ? ctx.chain.getCode(from) : Promise.resolve(undefined),
                 ]);
-                if (code !== undefined && code !== '0x') {
-                    // FiatToken verifies permits of accounts with code (e.g. EIP-7702 delegations) via ERC-1271.
-                    throw invalid('USDC permits from accounts with code (e.g. EIP-7702 delegated) are not supported; use authorization mode "none"');
-                }
+                // FiatToken checks permits of accounts with code through ERC-1271, i.e. an EIP-7702 delegate's code;
+                // only reviewed delegates are relayed. The transaction manager repeats this check before every broadcast.
+                const refusal = usdcPermitRefusal(code, ctx.eip7702PermitDelegates); // code is only read for USDC
+                if (refusal !== undefined) throw invalid(refusal);
                 digest = hashSdkTypedData(
                     buildPermitTypedData({ tokenDomain: token.domain, owner: from, spender, value, nonce, deadline: sub.request.deadline }),
                 );

@@ -48,12 +48,16 @@ available to it; the client remains responsible for trusted configuration and us
 7. **EIP-7702 accounts**: USDC checks permits of accounts with code through ERC-1271
    (`isValidSignature`) of the account's delegate, not with ECDSA. Such a permit fails if the
    delegate does not implement ERC-1271, and succeeds only if the delegate accepts the account's
-   signature, which the SDK cannot check. The relay refuses these permits
-   (`invalid_token_authorization`). So `prepareTransfer` refuses them with
-   `eip7702_permit_unsupported` unless the caller opts in with `allowEip7702Permit: true`. Instead,
-   approve the transfer contract once; while that allowance covers `amount + fee`,
-   `prepareTransfer` uses mode `none`. USDT0 permits use plain ECDSA and work for these accounts.
-   Contract accounts cannot sign at all (ECDSA only, no ERC-1271).
+   signature, which the SDK cannot check. So `prepareTransfer` refuses them with
+   `eip7702_permit_unsupported` unless the caller opts in with `allowEip7702Permit: true`. Opt in
+   only when the relay accepts the account's delegate: it lists the reviewed delegates in
+   `policy.eip7702PermitDelegates` of `GET /v1/info` and refuses the others
+   (`invalid_token_authorization`). `RelayClient.info()` does not return that field, so read it
+   with a plain request; the delegate is the last 20 bytes of the account's code
+   (`0xef0100 ‖ delegate`). Without the opt-in, approve the transfer contract once: while that
+   allowance covers `amount + fee`, `prepareTransfer` uses mode `none`. USDT0 permits use plain
+   ECDSA and work for these accounts. Contract accounts cannot sign at all (ECDSA only, no
+   ERC-1271).
 8. **Show the fee and ask for confirmation.** The fee is a signed field, and nothing caps it:
    `GaslessTransfer` has no maximum fee, and a greedy or compromised relay may quote any fee (its
    quote is only a hint). Wallets must show the fee (and amount and recipient) and let the user
