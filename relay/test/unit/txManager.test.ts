@@ -611,6 +611,37 @@ describe('an idle relay', () => {
         await queue({ mode: 'none' });
     });
 
+    describe('after a finality lag, while the finalized block cannot be read', () => {
+        let passes: Awaited<ReturnType<typeof idle>>;
+        beforeEach(async () => {
+            h.chain.mineBlocks(1000, { timestampDelta: 0 });
+            h.chain.finalized = h.chain.head.number - 700n;
+            passes = await idle();
+            await vi.advanceTimersByTimeAsync(HOUR_MS);
+            passes.mockClear();
+            h.chain.finalized = 'unsupported';
+        });
+
+        it('starts no pass at a readiness check, and still refuses submissions', async () => {
+            await h.relay.readiness();
+            await vi.advanceTimersByTimeAsync(HOUR_MS);
+            expect(passes).not.toHaveBeenCalled();
+            expect(h.relay.txManager.cannotSend()).toMatch(/^finality_lag: /);
+        });
+
+        it('keeps the lag in the passes too, until one reads a finalized block that is close enough', async () => {
+            await h.relay.alerts.check();
+            await vi.advanceTimersByTimeAsync(HOUR_MS);
+            expect(passes).toHaveBeenCalled();
+            expect(h.relay.txManager.cannotSend()).toMatch(/^finality_lag: /);
+
+            h.chain.finalized = h.chain.head.number;
+            await h.relay.alerts.check();
+            await vi.advanceTimersByTimeAsync(WAKE_MIN_GAP_MS);
+            expect(h.relay.txManager.cannotSend()).toBeUndefined();
+        });
+    });
+
     it('does not hold up a readiness check for a finalized block that does not come, and counts its late answer', async () => {
         h.chain.mineBlocks(1000, { timestampDelta: 0 });
         h.chain.finalized = h.chain.head.number;

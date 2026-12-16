@@ -960,7 +960,7 @@ export class TxManager {
     /**
      * Judges how far the finalized block is behind `head` while the relay is idle. A pass starts if it lags, and also if
      * the relay is unready for a lag that is gone: only a pass clears that, and admission refuses the requests that
-     * would start one.
+     * would start one. A finalized block that could not be read shows neither.
      */
     private async observeFinality(head: BlockInfo): Promise<void> {
         const passes = this.passes;
@@ -968,6 +968,7 @@ export class TxManager {
         // A pass that started meanwhile judges its own view.
         if (!this.idle || this.passes !== passes) return;
         this.setFinalityGauge(head, finalizedTag);
+        if (finalizedTag === undefined) return;
         const lag = this.finalityLagReason(head, finalizedTag);
         const others = this.healthReasons.filter((r) => !r.startsWith('finality_lag:'));
         if (lag === undefined && others.length === this.healthReasons.length) return;
@@ -3394,7 +3395,11 @@ export class TxManager {
                 `stalled: ${sendable.length} queued and ${moving.length} in-flight requests wait, but no relay transaction was broadcast, sped up or included for ${head.number - this.progressBlock} blocks`,
             );
         }
-        const finalityLag = this.finalityLagReason(head, view.finalizedTag);
+        // A finalized block that could not be read does not show that an earlier lag is gone.
+        const finalityLag =
+            view.finalizedTag === undefined
+                ? this.healthReasons.find((r) => r.startsWith('finality_lag:'))
+                : this.finalityLagReason(head, view.finalizedTag);
         if (finalityLag !== undefined) reasons.push(finalityLag);
         let oldest: bigint | undefined;
         for (const r of sendable) {
