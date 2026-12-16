@@ -43,7 +43,7 @@ tests:
       - series: probe_success{job="gasless-relay-readiness"}
         values: '1+0x10'
     alert_rule_test:
-      - {eval_time: 6m, alertname: RelayRpcHeadLagging, exp_alerts: []}
+      - {eval_time: 9m, alertname: RelayRpcHeadLagging, exp_alerts: []}
       - {eval_time: 6m, alertname: RelayGasBudgetNearLimit, exp_alerts: []}
       - {eval_time: 6m, alertname: RelayGasBudgetReached, exp_alerts: []}
       - {eval_time: 6m, alertname: RelayRevertedCallLoss, exp_alerts: []}
@@ -100,7 +100,7 @@ tests:
         exp_alerts:
           - exp_labels: {severity: critical, token: USDC}
             exp_annotations:
-              summary: Token implementation is unverified, changed or stale
+              summary: Token implementation is unverified or changed
               description: All authorization modes are held; review proxy, slot and implementation evidence before editing pins.
       - eval_time: 6m
         alertname: RelayUnready
@@ -129,14 +129,14 @@ tests:
     interval: 1m
     input_series:
       - series: relay_rpc_head_lag_blocks{rpc="1"}
-        values: '0+0x12'
+        values: '0+0x16'
       # 30 blocks behind for one minute, current again; then 30 blocks behind from minute 6 on.
       - series: relay_rpc_head_lag_blocks{rpc="2"}
-        values: '5 5 30 0 0 0 30+0x6'
+        values: '5 5 30 0 0 0 30+0x10'
     alert_rule_test:
       - {eval_time: 3m, alertname: RelayRpcHeadLagging, exp_alerts: []}
-      - {eval_time: 7m, alertname: RelayRpcHeadLagging, exp_alerts: []}
-      - eval_time: 8m
+      - {eval_time: 12m, alertname: RelayRpcHeadLagging, exp_alerts: []}
+      - eval_time: 13m
         alertname: RelayRpcHeadLagging
         exp_alerts:
           - exp_labels: {severity: warning, rpc: '2'}

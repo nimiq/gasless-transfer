@@ -160,7 +160,7 @@ export function createMetrics(options: { defaultMetrics?: boolean } = {}): Relay
         }),
         tokenImplementationUnavailable: new Gauge({
             name: 'relay_token_implementation_unavailable',
-            help: 'Token implementation verification unavailable, mismatched or stale (1 = all modes held)',
+            help: 'Token implementation verification unavailable or mismatched (1 = all modes held)',
             labelNames: ['token'] as const,
             registers,
             collect() {

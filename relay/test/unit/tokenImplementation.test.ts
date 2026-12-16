@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { HttpRequestError, RpcRequestError, TimeoutError, keccak256, type Address, type Hex } from 'viem';
 import type { ChainClient } from '../../src/chain/types.js';
-import { TokenImplementationMonitor, loadTokenImplementationPins, nextCheckDelayMs, parseTokenImplementationPins } from '../../src/ops/tokenImplementationMonitor.js';
+import { TokenImplementationMonitor, VERIFIED_RECHECK_MS, loadTokenImplementationPins, parseTokenImplementationPins, recheckDelayMs } from '../../src/ops/tokenImplementationMonitor.js';
 import { transferOperation } from '../../src/operations/transfer.js';
 import { LATE_RPC_GRACE_MS } from '../../src/tx/quorum.js';
 import { buildTransfer, createHarness, testDeployment, USDC, USDT0, type Harness } from '../helpers/harness.js';
@@ -68,13 +68,15 @@ describe('reviewed token implementation pins', () => {
         expect(await monitor.checkToken(USDC)).toBe(true);
     });
 
-    it('does not trust new code on restart and fails closed when observations age or a provider disagrees', async () => {
+    it('keeps a verified token available however long ago its last check was', async () => {
         const { h, monitor } = await setup();
-        h.clock.advance(121);
-        expect(await h.metrics.registry.metrics()).toContain(`relay_token_implementation_unavailable{token="${USDC}"} 1`);
-        expect(monitor.tokenUnavailable(USDC)).toBeDefined();
-        await monitor.check();
-        expect(monitor.tokenUnavailable(USDC)).toBeUndefined();
+        h.clock.advance(86_400);
+        expect(monitor.status()).toMatchObject({ ok: true, unavailable: [] });
+        expect(await h.metrics.registry.metrics()).toContain(`relay_token_implementation_unavailable{token="${USDC}"} 0`);
+    });
+
+    it('does not trust new code on restart and fails closed when a provider disagrees', async () => {
+        const { h, monitor } = await setup();
         const other = h.chain.rpcView();
         other.getStorageAt = async () => `0x${'00'.repeat(32)}` as Hex;
         h.chain.rpcClients = () => [h!.chain, other];
@@ -230,17 +232,6 @@ describe('token implementation check diagnostics and retries', () => {
         expect(alerts(h)[0]!.failures).toEqual([{ rpc: 2, stage: 'head', category: 'chain', reason: 'head_behind', attempts: 1 }]);
     });
 
-    it('counts the age of an observation from the start of its check', async () => {
-        const { h, monitor } = await setup();
-        const other = secondRpc(h);
-        const block = other.getBlock.bind(other);
-        // The check's reads take 100 s.
-        other.getBlock = async (tag) => { h!.clock.advance(100); return block(tag); };
-        expect(await monitor.checkToken(USDC)).toBe(true);
-        h.clock.advance(21);
-        expect(monitor.tokenUnavailable(USDC)).toBeDefined();
-    });
-
     it('holds quotes, submissions and broadcasts while an RPC stays unavailable and resumes once every RPC matches', async () => {
         const { h, monitor } = await setup();
         const other = secondRpc(h);
@@ -279,8 +270,123 @@ describe('token implementation check diagnostics and retries', () => {
         expect(h.logs.text()).not.toMatch(/rpc\.example|secret-key|Too Many/);
     });
 
-    it('checks sooner while a token is held, backing off to the normal interval', () => {
-        expect([0, 1, 2, 3, 4, 50].map(nextCheckDelayMs)).toEqual([30_000, 5_000, 10_000, 20_000, 30_000, 30_000]);
+    it('backs off the rechecks of a held token', () => {
+        expect([0, 1, 2, 3, 50].map(recheckDelayMs)).toEqual([5_000, 10_000, 20_000, 30_000, 30_000]);
+    });
+});
+
+describe('rechecks of the running monitor', () => {
+    afterEach(() => { vi.useRealTimers(); });
+
+    async function running() {
+        const { h, monitor } = await setup();
+        vi.useFakeTimers();
+        const heads = vi.spyOn(h.chain, 'getBlock');
+        return { h, monitor, heads };
+    }
+
+    it('checks verified tokens only every VERIFIED_RECHECK_MS', async () => {
+        const { monitor, heads } = await running();
+        monitor.start();
+        await vi.advanceTimersByTimeAsync(VERIFIED_RECHECK_MS - 1);
+        expect(heads).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        // One head per token.
+        expect(heads).toHaveBeenCalledTimes(2);
+        expect(monitor.status().ok).toBe(true);
+    });
+
+    it('rechecks only the token that a check before a broadcast held, until it matches again', async () => {
+        const { h, monitor, heads } = await running();
+        monitor.start();
+        h.chain.codes.set(USDC.toLowerCase(), '0x6001');
+        expect(await monitor.checkToken(USDC)).toBe(false);
+        heads.mockClear();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(heads).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(heads).toHaveBeenCalledTimes(1);
+        expect(monitor.tokenUnavailable(USDC)).toBeDefined();
+        installTokenPins(h.chain);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(heads).toHaveBeenCalledTimes(2);
+        expect(monitor.tokenUnavailable(USDC)).toBeUndefined();
+        // Back to the checks of all tokens, the first one VERIFIED_RECHECK_MS after the start.
+        await vi.advanceTimersByTimeAsync(VERIFIED_RECHECK_MS - 15_000 - 1);
+        expect(heads).toHaveBeenCalledTimes(2);
+    });
+
+    it('still checks the verified tokens every VERIFIED_RECHECK_MS while another one stays held', async () => {
+        const { h, monitor } = await running();
+        monitor.start();
+        h.chain.codes.set(USDC.toLowerCase(), '0x6001');
+        expect(await monitor.checkToken(USDC)).toBe(false);
+        h.chain.storage.set(`${USDT0.toLowerCase()}:${TEST_IMPLEMENTATION_SLOT}`, `0x${'00'.repeat(12)}${'22'.repeat(20)}`);
+        await vi.advanceTimersByTimeAsync(VERIFIED_RECHECK_MS - 1);
+        expect(monitor.tokenUnavailable(USDT0)).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(monitor.tokenUnavailable(USDT0)).toBeDefined();
+    });
+
+    it('checks the verified tokens also when their check is due during a recheck of a held one', async () => {
+        const { h, monitor } = await running();
+        monitor.start();
+        h.chain.codes.set(USDC.toLowerCase(), '0x6001');
+        expect(await monitor.checkToken(USDC)).toBe(false);
+        h.chain.storage.set(`${USDT0.toLowerCase()}:${TEST_IMPLEMENTATION_SLOT}`, `0x${'00'.repeat(12)}${'22'.repeat(20)}`);
+        // The recheck of USDC that is under way when the check of all tokens is due does not end.
+        await vi.advanceTimersByTimeAsync(VERIFIED_RECHECK_MS - 31_000);
+        const code = h.chain.getCode.bind(h.chain);
+        let answer = (): void => undefined;
+        const held = new Promise<void>((resolve) => { answer = resolve; });
+        h.chain.getCode = async (address) => {
+            if (address.toLowerCase() === USDC.toLowerCase()) await held;
+            return code(address);
+        };
+        await vi.advanceTimersByTimeAsync(31_000);
+        expect(monitor.tokenUnavailable(USDT0)).toBeDefined();
+        answer();
+    });
+
+    it('rechecks a token that was held before the monitor started', async () => {
+        const { h, monitor } = await running();
+        h.chain.codes.set(USDC.toLowerCase(), '0x6001');
+        await monitor.check();
+        installTokenPins(h.chain);
+        monitor.start();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(monitor.status().ok).toBe(true);
+    });
+
+    it('rechecks a token that a late answer held after its check passed', async () => {
+        const { h, monitor } = await running();
+        monitor.start();
+        const slow = h.chain.rpcView();
+        const block = slow.getBlock.bind(slow);
+        const storage = slow.getStorageAt!.bind(slow);
+        slow.getBlock = async (tag) => { await new Promise((resolve) => setTimeout(resolve, LATE_RPC_GRACE_MS + 1_000)); return block(tag); };
+        slow.getStorageAt = async () => `0x${'00'.repeat(12)}${'22'.repeat(20)}` as Hex;
+        h.chain.rpcClients = () => [h!.chain, h!.chain.rpcView(), slow];
+        const checked = monitor.checkToken(USDC);
+        await vi.advanceTimersByTimeAsync(LATE_RPC_GRACE_MS);
+        expect(await checked).toBe(true);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(monitor.tokenUnavailable(USDC)).toBeDefined();
+        slow.getStorageAt = storage;
+        slow.getBlock = block;
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(monitor.tokenUnavailable(USDC)).toBeUndefined();
+    });
+
+    it('does not recheck once stopped', async () => {
+        const { h, monitor, heads } = await running();
+        monitor.start();
+        h.chain.codes.set(USDC.toLowerCase(), '0x6001');
+        await monitor.checkToken(USDC);
+        await monitor.stop();
+        heads.mockClear();
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(heads).not.toHaveBeenCalled();
     });
 });
 
