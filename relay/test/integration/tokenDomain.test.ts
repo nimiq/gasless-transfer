@@ -18,7 +18,7 @@ const WAIT = { timeoutMs: 30_000, pollIntervalMs: 100 } as const;
 
 beforeAll(async () => {
     stack = await startStack();
-    // Check the token domains every second (default 60 s).
+    // Check the token domains every second (default one hour).
     relay = await startRelay(stack, { env: { RELAY_TOKEN_DOMAIN_CHECK_SECONDS: '1' } });
 });
 

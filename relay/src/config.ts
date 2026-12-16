@@ -387,7 +387,7 @@ export function loadConfig(processEnv: Env): RelayConfig {
             preflightCooldownMs: integer(env, 'RELAY_PREFLIGHT_COOLDOWN_SECONDS', DEFAULT_ADMISSION.preflightCooldownMs / 1000, 0, 86_400) * 1000,
         },
         readinessCacheMs: integer(env, 'RELAY_READINESS_CACHE_MS', DEFAULT_READINESS_CACHE_MS, 0, 60_000),
-        tokenDomainCheckMs: integer(env, 'RELAY_TOKEN_DOMAIN_CHECK_SECONDS', 60, 0, 86_400) * 1000,
+        tokenDomainCheckMs: integer(env, 'RELAY_TOKEN_DOMAIN_CHECK_SECONDS', 3600, 0, 86_400) * 1000,
         tokenPinsFile: raw(env, 'RELAY_TOKEN_PINS_FILE'),
         eip7702DelegatesFile: raw(env, 'RELAY_EIP7702_DELEGATES_FILE'),
         rpcUrls,

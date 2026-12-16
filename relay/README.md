@@ -167,7 +167,7 @@ A sender (`request.from`) has at most one request queued or in flight, across to
 
 | Variable | Default | Range | Description |
 |---|---|---|---|
-| `RELAY_TOKEN_DOMAIN_CHECK_SECONDS` | `60` | 0–86400 | Interval of the token domain check (see [Monitors](#token-domain-monitoring)). `0` disables it: the readings of startup verification then stay as they are until the next restart, so a mismatch found at startup keeps the relay `degraded` (and that token's permit and meta-tx refused) until then, even if the rename is reverted, and a change while the relay runs is not noticed. |
+| `RELAY_TOKEN_DOMAIN_CHECK_SECONDS` | `3600` | 0–86400 | Interval of the token domain check (see [Monitors](#token-domain-monitoring)). `0` disables it: the readings of startup verification then stay as they are until the next restart, so a mismatch found at startup keeps the relay `degraded` (and that token's permit and meta-tx refused) until then, even if the rename is reverted, and a change while the relay runs is not noticed. |
 
 ### Alert monitor
 
@@ -440,7 +440,7 @@ Messages carry no client addresses, senders or request data. Every transition is
 
 ### Token-domain monitoring
 
-The token-domain monitor reads each token's `DOMAIN_SEPARATOR()` at startup and every `RELAY_TOKEN_DOMAIN_CHECK_SECONDS`. A mismatch refuses permit/meta-transaction quotes and submissions with `unsupported_auth_mode`; existing-allowance mode and other tokens remain available. Readiness reports `degraded`, the mismatch metric is set and an alert is logged. A failed read retains the last state; a matching later reading clears it. A permanent domain change requires compatible deployment metadata and client pins. Disabling the interval retains the startup readings until restart.
+The token-domain monitor reads each token's `DOMAIN_SEPARATOR()` at startup and every `RELAY_TOKEN_DOMAIN_CHECK_SECONDS`, and at least every 60 seconds while one differs or after a failed read (unless the interval is `0`). A mismatch refuses permit/meta-transaction quotes and submissions with `unsupported_auth_mode`; existing-allowance mode and other tokens remain available. Readiness reports `degraded`, the mismatch metric is set and an alert is logged. A failed read retains the last state; a matching later reading clears it. Until the check after a change, quotes for these modes are still given, but a submission signed for the old domain fails its simulation and is refused, so nothing is sent; after a change is reverted, these modes stay refused until the next check, at most 60 seconds later. A permanent domain change requires compatible deployment metadata and client pins. Disabling the interval retains the startup readings until restart.
 
 ### RPC history
 
