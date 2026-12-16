@@ -7,10 +7,10 @@
 // RELAY_MAX_FEE_PER_GAS_GWEI, unbounded by its fee. The same price lowers break-even, so the relay would accept fees
 // far below the real gas cost and lose on ordinary, successful transfers.
 //
-// So the Chainlink feed is read through every configured RPC. A reading is taken only when every RPC answers and the
+// So the Chainlink feed is read through every configured RPC. A reading is taken only when a majority answers and the
 // readings agree within 10 % (the relay then uses the highest). While they disagree, pricing is unavailable
 // (relay_price_unavailable_total{reason="rpc_disagreement"}, relay_price_source{source="chainlink"} 0): new requests
-// are refused and queued ones are held. Trust model: at least one configured RPC is honest; with a single RPC a wrong
+// are refused and queued ones are held. Trust model: fewer than a majority of the RPCs lie; with a single RPC a wrong
 // but plausible price cannot be detected (relay/docs/transaction-lifecycle.md, "Several RPCs").
 //
 // The test gives the relay the liar first and one honest RPC. The request is accepted while the RPCs agree and held

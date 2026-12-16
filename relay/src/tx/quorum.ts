@@ -8,6 +8,8 @@
 // cannot make one while another configured RPC is honest. What the first RPC decides alone (readiness, the ordinary
 // reads, and the end of a queued request before its first broadcast) is listed in relay/docs/transaction-lifecycle.md,
 // "Several RPCs", with the rules and the trust model.
+//
+// The token implementation check and the POL/USD price need rpcMajority of the RPCs instead, and no contradicting answer.
 import { BaseError, ContractFunctionZeroDataError, decodeEventLog, encodeEventTopics, pad, type Address, type Hex } from 'viem';
 import { gaslessTransferAbi } from '@nimiq/gasless-sdk/core';
 import { readIntentNonce } from '../chain/reads.js';
@@ -20,6 +22,43 @@ import { effectiveFinalized, fallbackFinalized } from './policy.js';
 export function rpcClientsOf(chain: ChainClient): readonly ChainClient[] {
     const clients = chain.rpcClients?.();
     return clients && clients.length > 0 ? clients : [chain];
+}
+
+/**
+ * How many of `configured` RPCs must confirm the token implementation pins or give a POL/USD reading: a majority, so one
+ * of three may be without an answer, and neither of two. An answer that contradicts the others is never outvoted.
+ */
+export function rpcMajority(configured: number): number {
+    return Math.floor(configured / 2) + 1;
+}
+
+/** How long askRpcs still waits for the other RPCs once enough of them answered. */
+export const LATE_RPC_GRACE_MS = 1_000;
+
+/**
+ * The outcomes of `asks` (one per RPC, by position) once all have settled, or LATE_RPC_GRACE_MS after `needed` of them
+ * were fulfilled with an answer that `confirms`: an RPC that hangs must not delay every check by its timeouts. Those
+ * still under way then are undefined; what they answer later is the caller's to judge.
+ */
+export async function askRpcs<T>(asks: readonly Promise<T>[], needed: number, confirms: (answer: T) => boolean): Promise<readonly (PromiseSettledResult<T> | undefined)[]> {
+    const outcomes = new Array<PromiseSettledResult<T> | undefined>(asks.length).fill(undefined);
+    let left = asks.length;
+    let confirmed = 0;
+    let grace: NodeJS.Timeout | undefined;
+    await new Promise<void>((resolve) => {
+        const settle = (i: number, outcome: PromiseSettledResult<T>): void => {
+            outcomes[i] = outcome;
+            left -= 1;
+            if (outcome.status === 'fulfilled' && confirms(outcome.value)) confirmed += 1;
+            if (left === 0) resolve();
+            else if (confirmed >= needed) grace ??= setTimeout(resolve, LATE_RPC_GRACE_MS);
+        };
+        asks.forEach((ask, i) => {
+            ask.then((value) => settle(i, { status: 'fulfilled', value }), (reason: unknown) => settle(i, { status: 'rejected', reason }));
+        });
+    });
+    clearTimeout(grace);
+    return [...outcomes];
 }
 
 /** A read on an RPC was not started because the pass has used up the time for such reads (see withReadBudget). */

@@ -17,8 +17,8 @@
 //   re-simulated on the liar and a cancel signed for a transfer that executed;
 // - POL/USD (ChainlinkPriceSource): the liar answers a wrong price inside the accepted band; the honest RPC's feed
 //   read fails once. The liar's price would be the spend cap and break-even for the price cache period
-//   (RELAY_PRICE_CACHE_SECONDS). A refresh without an answer from every RPC, or with readings that disagree, rejects
-//   pricing instead (PriceUnavailableError) until a reading every RPC agrees on is available.
+//   (RELAY_PRICE_CACHE_SECONDS). A refresh without answers from a majority (here both), or with readings that disagree, rejects
+//   pricing instead (PriceUnavailableError) until a reading the RPCs agree on is available.
 //
 // Each scenario has a control in which the honest RPC answers every read.
 import { afterEach, describe, expect, it } from 'vitest';

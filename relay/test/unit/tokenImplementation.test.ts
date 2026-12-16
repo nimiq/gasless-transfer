@@ -3,6 +3,7 @@ import { HttpRequestError, RpcRequestError, TimeoutError, keccak256, type Addres
 import type { ChainClient } from '../../src/chain/types.js';
 import { TokenImplementationMonitor, loadTokenImplementationPins, nextCheckDelayMs, parseTokenImplementationPins } from '../../src/ops/tokenImplementationMonitor.js';
 import { transferOperation } from '../../src/operations/transfer.js';
+import { LATE_RPC_GRACE_MS } from '../../src/tx/quorum.js';
 import { buildTransfer, createHarness, testDeployment, USDC, USDT0, type Harness } from '../helpers/harness.js';
 import { installTokenPins, TEST_IMPLEMENTATION, TEST_IMPLEMENTATION_SLOT, testTokenPins, testTokenPinsJson } from '../helpers/tokenPins.js';
 
@@ -177,12 +178,12 @@ describe('token implementation check diagnostics and retries', () => {
     it('reports every RPC that did not confirm the pins, without retrying once one failed for good', async () => {
         const { h, monitor } = await setup();
         const other = secondRpc(h);
-        other.getStorageAt = async () => rateLimited();
+        other.getChainId = async () => rateLimited();
         h.chain.codes.set(TEST_IMPLEMENTATION.toLowerCase(), '0x6002');
         expect(await monitor.checkToken(USDC)).toBe(false);
         expect(alerts(h)[0]!.failures).toEqual([
             { rpc: 1, stage: 'implementation_code', category: 'pins', reason: 'mismatch', attempts: 1 },
-            { rpc: 2, stage: 'implementation_slot', category: 'transport', reason: 'rate_limited', rpcCode: -32029, attempts: 1 },
+            { rpc: 2, stage: 'chain_id', category: 'transport', reason: 'rate_limited', rpcCode: -32029, attempts: 1 },
         ]);
     });
 
@@ -280,5 +281,170 @@ describe('token implementation check diagnostics and retries', () => {
 
     it('checks sooner while a token is held, backing off to the normal interval', () => {
         expect([0, 1, 2, 3, 4, 50].map(nextCheckDelayMs)).toEqual([30_000, 5_000, 10_000, 20_000, 30_000, 30_000]);
+    });
+});
+
+/** An RPC that rate-limits every request, in front of the fake chain. */
+function rateLimitedRpc(harness: Harness): ChainClient {
+    const view = harness.chain.rpcView();
+    return Object.fromEntries(Object.keys(view).map((name) => [name, async () => rateLimited()])) as unknown as ChainClient;
+}
+
+describe('token implementation check with three RPCs', () => {
+    const partial = (harness: Harness) => entries(harness).filter((entry) => typeof entry.msg === 'string' && entry.msg.startsWith('token implementation verified without every RPC'));
+
+    it('relays a transfer while one of three RPCs rate-limits every request', async () => {
+        const { h, monitor } = await setup();
+        // The outage starts after startup: a new database needs every RPC once, for the relay's first tx nonce.
+        await h.relay.txManager.recover();
+        h.chain.rpcClients = () => [h!.chain, rateLimitedRpc(h!), h!.chain.rpcView()];
+        const transfer = await buildTransfer(h, { token: USDC, mode: 'permit' });
+        await h.relay.pipeline.submit(transferOperation, transfer.body);
+        await h.relay.txManager.tick();
+        expect(h.chain.broadcasts).toHaveLength(1);
+        h.chain.mine();
+        await h.relay.txManager.tick();
+        expect(h.store.getRequest(transfer.id)!.status).toBe('mined');
+        expect(monitor.status().ok).toBe(true);
+        expect((await h.relay.readiness()).ready).toBe(true);
+        expect((await h.relay.app.inject({ method: 'GET', url: `/v1/fee?operation=transfer&token=${USDC}&authMode=permit` })).statusCode).toBe(200);
+        expect(alerts(h)).toHaveLength(0);
+    });
+
+    it('stops retrying an RPC once the two others confirmed the pins, and logs that check at most every 5 minutes', async () => {
+        const { h } = await setup();
+        const monitor = new TokenImplementationMonitor({ chain: h.chain, pins: testTokenPins(), clock: h.clock, logger: h.logs.logger, retryDelaysMs: [100, 100] });
+        const limited = rateLimitedRpc(h);
+        let attempts = 0;
+        limited.getChainId = async () => { attempts += 1; return rateLimited(); };
+        h.chain.rpcClients = () => [h!.chain, limited, h!.chain.rpcView()];
+        expect(await monitor.checkToken(USDC)).toBe(true);
+        expect(monitor.tokenUnavailable(USDC)).toBeUndefined();
+        expect(partial(h)).toEqual([expect.objectContaining({
+            token: USDC, confirmed: 2, needed: 2, failures: [expect.objectContaining({ rpc: 2, category: 'transport', reason: 'rate_limited', attempts: 1 })],
+        })]);
+        // Longer than both retry delays.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        expect(attempts).toBe(1);
+        h.clock.advance(299);
+        expect(await monitor.checkToken(USDC)).toBe(true);
+        expect(partial(h)).toHaveLength(1);
+        h.clock.advance(1);
+        expect(await monitor.checkToken(USDC)).toBe(true);
+        expect(partial(h)).toHaveLength(2);
+        expect(h.logs.text()).not.toMatch(/rpc\.example|secret-key|Too Many/);
+    });
+
+    it('holds the token while two of three RPCs do not answer', async () => {
+        const { h } = await setup();
+        const monitor = new TokenImplementationMonitor({ chain: h.chain, pins: testTokenPins(), clock: h.clock, logger: h.logs.logger, retryDelaysMs: [] });
+        h.chain.rpcClients = () => [h!.chain, rateLimitedRpc(h!), rateLimitedRpc(h!)];
+        expect(await monitor.checkToken(USDC)).toBe(false);
+        expect(alerts(h)[0]!.failures).toEqual([expect.objectContaining({ rpc: 2 }), expect.objectContaining({ rpc: 3 })]);
+    });
+
+    it.each([
+        ['a different implementation', (o: ChainClient) => { o.getStorageAt = async () => `0x${'00'.repeat(12)}${'22'.repeat(20)}` as Hex; }, 'mismatch'],
+        ['no code', (o: ChainClient) => { o.getCode = async () => '0x'; }, 'empty'],
+        ['another chain', (o: ChainClient) => { o.getChainId = async () => 1; }, 'chain_mismatch'],
+    ] as const)('holds the token when one of three RPCs shows %s, also after the two others confirmed the pins', async (_name, inject, reason) => {
+        const { h } = await setup();
+        const monitor = new TokenImplementationMonitor({ chain: h.chain, pins: testTokenPins(), clock: h.clock, logger: h.logs.logger });
+        const contradicting = h.chain.rpcView();
+        inject(contradicting);
+        // Its answer comes last.
+        const block = contradicting.getBlock.bind(contradicting);
+        contradicting.getBlock = async (tag) => { await new Promise((resolve) => setTimeout(resolve, 50)); return block(tag); };
+        h.chain.rpcClients = () => [h!.chain, contradicting, h!.chain.rpcView()];
+        expect(await monitor.checkToken(USDC)).toBe(false);
+        expect(monitor.tokenUnavailable(USDC)).toBeDefined();
+        expect(alerts(h)[0]!.failures).toEqual([expect.objectContaining({ rpc: 2, reason, attempts: 1 })]);
+    });
+
+    it('does not let one inflated head raise the freshness floor while another RPC does not answer', async () => {
+        const { h } = await setup();
+        const monitor = new TokenImplementationMonitor({ chain: h.chain, pins: testTokenPins(), clock: h.clock, logger: h.logs.logger, retryDelaysMs: [] });
+        const inflated = { ...h.chain.head, number: h.chain.head.number + 1_000n, hash: keccak256('0xbeef') };
+        const faulty = h.chain.rpcView();
+        faulty.getBlock = async () => inflated;
+        faulty.getBlockByNumber = async (n: bigint) => (n === inflated.number ? inflated : null);
+        h.chain.rpcClients = () => [h!.chain, faulty, rateLimitedRpc(h!)];
+        expect(await monitor.checkToken(USDC)).toBe(true);
+        h.chain.rpcClients = () => [h!.chain, h!.chain.rpcView(), h!.chain.rpcView()];
+        expect(await monitor.checkToken(USDC)).toBe(true);
+        expect(alerts(h)).toHaveLength(0);
+    });
+
+    it('waits only briefly for an RPC that hangs once the two others confirmed the pins', async () => {
+        const { h, monitor } = await setup();
+        const hanging = h.chain.rpcView();
+        hanging.getBlock = () => new Promise(() => undefined);
+        h.chain.rpcClients = () => [h!.chain, h!.chain.rpcView(), hanging];
+        expect(await monitor.checkToken(USDC)).toBe(true);
+        expect(partial(h)).toEqual([expect.objectContaining({ confirmed: 2, needed: 2, failures: [], unanswered: [3] })]);
+    });
+
+    it('holds the token on a contradicting answer that comes after the check passed, and then waits for that RPC', async () => {
+        const { h, monitor } = await setup();
+        const slow = h.chain.rpcView();
+        const block = slow.getBlock.bind(slow);
+        let answer: (() => void) | undefined;
+        slow.getBlock = (tag) => new Promise((resolve) => { answer = () => resolve(block(tag)); });
+        slow.getStorageAt = async () => `0x${'00'.repeat(12)}${'22'.repeat(20)}` as Hex;
+        h.chain.rpcClients = () => [h!.chain, h!.chain.rpcView(), slow];
+        expect(await monitor.checkToken(USDC)).toBe(true);
+        answer!();
+        await vi.waitFor(() => expect(monitor.tokenUnavailable(USDC)).toBeDefined());
+        expect(alerts(h)[0]!.failures).toEqual([expect.objectContaining({ rpc: 3, reason: 'mismatch' })]);
+        // The two others confirm the pins again, but the check waits longer than the usual grace for RPC 3.
+        answer = undefined;
+        const next = monitor.checkToken(USDC);
+        await new Promise((resolve) => setTimeout(resolve, LATE_RPC_GRACE_MS + 200));
+        expect(monitor.tokenUnavailable(USDC)).toBeDefined();
+        answer!();
+        expect(await next).toBe(false);
+        // Once it shows the reviewed values, the token is released.
+        slow.getStorageAt = h.chain.rpcView().getStorageAt!;
+        answer = undefined;
+        const last = monitor.checkToken(USDC);
+        await vi.waitFor(() => expect(answer).toBeDefined());
+        answer!();
+        expect(await last).toBe(true);
+    });
+
+    it('holds the token on a changed slot even when that RPC fails the reads made with it', async () => {
+        const { h, monitor } = await setup();
+        const other = h.chain.rpcView();
+        other.getStorageAt = async () => `0x${'00'.repeat(12)}${'22'.repeat(20)}` as Hex;
+        other.getCode = async () => rateLimited();
+        h.chain.rpcClients = () => [h!.chain, h!.chain.rpcView(), other];
+        expect(await monitor.checkToken(USDC)).toBe(false);
+        expect(alerts(h)[0]!.failures).toEqual([expect.objectContaining({ rpc: 3, stage: 'implementation_slot', reason: 'mismatch' })]);
+    });
+
+    it('releases the token when the RPC that contradicted the pins stops answering and the two others confirm them', async () => {
+        const { h, monitor } = await setup();
+        const other = h.chain.rpcView();
+        other.getStorageAt = async () => `0x${'00'.repeat(12)}${'22'.repeat(20)}` as Hex;
+        h.chain.rpcClients = () => [h!.chain, h!.chain.rpcView(), other];
+        expect(await monitor.checkToken(USDC)).toBe(false);
+        h.chain.rpcClients = () => [h!.chain, h!.chain.rpcView(), rateLimitedRpc(h!)];
+        expect(await monitor.checkToken(USDC)).toBe(true);
+        expect(monitor.tokenUnavailable(USDC)).toBeUndefined();
+    });
+
+    it('holds the token on a late contradicting answer at a head below the one the check confirmed', async () => {
+        const { h, monitor } = await setup();
+        const old = h.chain.head;
+        h.chain.mine();
+        const slow = h.chain.rpcView();
+        let answer: (() => void) | undefined;
+        slow.getBlock = () => new Promise((resolve) => { answer = () => resolve(old); });
+        slow.getStorageAt = async () => `0x${'00'.repeat(12)}${'22'.repeat(20)}` as Hex;
+        h.chain.rpcClients = () => [h!.chain, h!.chain.rpcView(), slow];
+        expect(await monitor.checkToken(USDC)).toBe(true);
+        answer!();
+        await vi.waitFor(() => expect(monitor.tokenUnavailable(USDC)).toBeDefined());
+        expect(alerts(h)[0]!.failures).toEqual([expect.objectContaining({ rpc: 3, reason: 'mismatch' })]);
     });
 });

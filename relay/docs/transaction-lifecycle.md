@@ -40,7 +40,7 @@ Only one pass runs at a time. The next pass starts `RELAY_POLL_INTERVAL_MS` afte
 
 ## Several RPCs
 
-`RELAY_RPC_URLS` provides ordered failover for ordinary reads and separate clients for decisions requiring every provider. Broadcasts go to all configured providers.
+`RELAY_RPC_URLS` provides ordered failover for ordinary reads and separate clients for decisions requiring every provider and checks requiring a majority of them. Broadcasts go to all configured providers.
 
 ### Ordinary reads
 
@@ -66,7 +66,6 @@ Every configured provider must support the decision in the same pass, using its 
 | The stored next nonce is raised from chain state (pending transactions of the key that the relay does not track, at startup and before a broadcast) | Its `pending` count. The next nonce is raised only to the lowest of them; a single RPC's answer is never stored. |
 | The stored next nonce is lowered (nonces at the top re-used) | Its `latest` and `pending` counts. Only nonces above the highest of them are re-used. |
 | A nonce gap is filled | Its `latest` count. Fillers are signed only for nonces at or above the highest `latest` count, at most `RELAY_MAX_IN_FLIGHT` of them per pass. |
-| A POL/USD reading is taken | A reading that passes the §6.4 checks; all readings within 10 % of each other. The relay then uses the highest (the lower spend cap and the higher break-even). |
 
 For foreign-transaction settlement, the intent-nonce check in [States](#states) also applies. A provider's earlier answer on the use of an intent nonce is re-used only while that provider still shows the same block hash at its height and the same evidence in it (the invalidation's log, the call's successful receipt in that block, or the block's timestamp after the deadline); otherwise it is located again.
 
@@ -78,7 +77,13 @@ Undoing a mined outcome requires heads with timestamps later than the relay's re
 
 A prolonged decision wait logs an alert after `RELAY_STUCK_AFTER_BLOCKS` and increments `relay_decision_waits_total`. An unavailable provider can hold settlement, requeue or nonce maintenance until it returns or the operator changes configuration and restarts. Preserve the database during that intervention.
 
-POL/USD readings require usable responses from every provider within 10% of each other; the highest reading is used. If any provider is unavailable, disagrees, or returns an invalid reading, the refresh fails and the price cache is cleared. No static or previous price is substituted. See [Fees](../README.md#fees).
+### Checks requiring a majority of the providers
+
+The POL/USD price and the token implementation check gate new calls. Both ask every provider and need a majority of them (both of two, two of three, three of four), so with three providers one that is unavailable does not stop relaying. A contradicting answer from any provider is never outvoted: it fails the check even when all others agree. These checks therefore hold while fewer than a majority of the providers are dishonest, whereas the decisions above need only one honest provider. Once a majority confirmed, both wait at most 1 s for the remaining providers. A later answer that contradicts the result withdraws it, and the check then waits for every provider until it passes again.
+
+POL/USD readings must be usable and within 10% of each other; the highest reading is used. If too few providers answer, or any of them disagrees or returns an invalid reading, the refresh fails and the price cache is cleared. No static or previous price is substituted. See [Fees](../README.md#fees).
+
+The token implementation check is described under [Token implementation pins](../README.md#token-implementation-pins).
 
 ## Nonces
 
@@ -214,7 +219,7 @@ window = 2 × (7200 + RELAY_UNKNOWN_NONCE_GRACE_BLOCKS
 | `relay_queue_backlog_blocks` | Blocks the oldest queued request that can be sent has waited (0: none). |
 | `relay_decision_waits_total{decision}` | ALERT: a decision waited longer than `RELAY_STUCK_AFTER_BLOCKS` for every RPC to confirm or for evidence (`requeue`, `nonce_evidence`, `receipt`, `outcome`, `settle`). Check the RPCs; the ALERT log line names an RPC that does not answer. |
 | `relay_unsettled_requests` | Provisional outcomes (`mined`, `failed`, `expired`) that wait to settle. Above 32 the relay reports `settle_backlog` (degraded). Alert on steady growth: an RPC holds settlements back. |
-| `relay_price_unavailable_total{reason}` | Oracle rejection; `rpc_disagreement` when prices differ by more than 10 %, `rpc_error` when any provider fails to answer. |
+| `relay_price_unavailable_total{reason}` | Oracle rejection; `rpc_disagreement` when prices differ by more than 10 %, `rpc_error` when fewer than a majority of the providers answer. |
 | `relay_finality_lag_blocks` | Head minus the `finalized` tag, or -1 if the tag is unsupported. |
 | `relay_rpc_history_unavailable{rpc}` | ALERT when 1: the RPC (position in `RELAY_RPC_URLS`) refused the state of older blocks in the last check it answered (see [RPC configuration](#rpc-configuration)); the relay is degraded. |
 | `relay_request_rows`, `relay_requests_pruned_total` | Stored requests and deletions by retention. |

@@ -4,6 +4,7 @@ import { readFeedDecimals, readLatestRoundData } from '../chain/reads.js';
 import { monotonicMs, nowSeconds, type Clock } from '../clock.js';
 import type { Logger } from '../logger.js';
 import type { RelayMetrics } from '../metrics.js';
+import { answeredNoData, askRpcs, rpcClientsOf, rpcMajority } from '../tx/quorum.js';
 import { formatFixed, parseFixed } from '../util/bigint.js';
 
 export type PriceSourceKind = 'chainlink';
@@ -48,7 +49,7 @@ const MAX_FEED_DECIMALS = 18;
  * The feed is read through every configured RPC. Readings agree when the highest is at most this many
  * percent above the lowest; the relay then uses the highest (the lower spend cap and the higher break-even).
  * Otherwise it rejects the price and raises an alert (reason `rpc_disagreement`). A reading is taken only when
- * every RPC answers; see ChainlinkPriceSource.
+ * rpcMajority of the RPCs answer; see ChainlinkPriceSource.
  */
 const PRICE_AGREEMENT_PERCENT = 10;
 /**
@@ -108,11 +109,11 @@ type FeedAnswer = { readonly reading: PriceReading } | { readonly rejected: stri
 /**
  * Chainlink POL/USD ("MATIC / USD") with the §6.4 checks, read through every configured RPC: a single
  * RPC must not be able to set the price, because the price sets the spend cap and break-even.
- * - A reading is taken only when every RPC answers. Each must give a usable
- *   reading, and the readings must agree within PRICE_AGREEMENT_PERCENT; the relay then uses the highest.
- * - When an RPC does not answer, the refresh fails. Answers from the other RPCs are not used alone.
- * - Any rejection (stale round, price out of bounds, non-positive answer, bad decimals, readings that disagree, or an
- *   RPC that does not answer) rejects pricing and raises an alert: an
+ * - A reading is taken only when rpcMajority of the RPCs answer (two of three, both of two). Every RPC that answers must
+ *   give a usable reading, and the readings must agree within PRICE_AGREEMENT_PERCENT; the relay then uses the highest.
+ * - When fewer RPCs answer, the refresh fails (`rpc_error`): one RPC of several never sets the price alone.
+ * - Any rejection (stale round, price out of bounds, non-positive answer, bad decimals, readings that disagree, or too
+ *   few answers) rejects pricing and raises an alert: an
  *   error log (rate limited) and `relay_price_unavailable_total{reason}`. No static price is used.
  * With a single RPC, that RPC decides alone: a wrong but plausible price cannot be detected
  * (relay/docs/transaction-lifecycle.md, "Several RPCs").
@@ -137,6 +138,10 @@ export class ChainlinkPriceSource implements PriceSource {
     private inflight: Promise<PriceReading> | undefined;
     /** Monotonic time of the last alert. */
     private lastAlertMonoMs = Number.NEGATIVE_INFINITY;
+    /** Monotonic time of the last warning about a reading taken without every RPC. */
+    private lastSilentWarningMonoMs = Number.NEGATIVE_INFINITY;
+    /** The last answer that contradicted the others: refreshes wait for every RPC, without LATE_RPC_GRACE_MS, until one succeeds. */
+    private contradiction: { readonly reason: string } | undefined;
 
     constructor(private readonly options: ChainlinkPriceSourceOptions) {
         this.feed = options.feed;
@@ -157,43 +162,69 @@ export class ChainlinkPriceSource implements PriceSource {
     }
 
     private async fetch(): Promise<PriceReading> {
+        const known = this.contradiction;
         let reading: PriceReading;
         try {
-            reading = await this.readFeed();
+            reading = await this.readFeed(known !== undefined);
         } catch (err) {
             if (err instanceof PriceUnavailableError) throw err;
             return this.reject('rpc_error', err);
         }
+        // A late answer to an earlier refresh can contradict it meanwhile.
+        if (this.contradiction !== undefined && this.contradiction !== known) return this.reject(this.contradiction.reason);
+        this.contradiction = undefined;
         this.cached = { reading, atMonoMs: monotonicMs(this.options.clock) };
         this.rejected = undefined;
         setSourceGauge(this.options.metrics, reading);
         return reading;
     }
 
-    private async readFeed(): Promise<PriceReading> {
-        const rpcs = this.options.chain.rpcClients?.() ?? [this.options.chain];
-        const results = await Promise.allSettled(rpcs.map((rpc, index) => this.readOne(rpc, index)));
+    private async readFeed(waitForAll: boolean): Promise<PriceReading> {
+        const rpcs = rpcClientsOf(this.options.chain);
+        const asks = rpcs.map((rpc, index) => this.readOne(rpc, index));
+        const needed = rpcMajority(rpcs.length);
+        const results = await askRpcs(asks, waitForAll ? rpcs.length : needed, (answer) => 'reading' in answer);
         const answers: Array<{ rpc: number; answer: FeedAnswer }> = [];
         const silent: number[] = [];
         let firstError: unknown;
         results.forEach((r, index) => {
-            if (r.status === 'fulfilled') answers.push({ rpc: index + 1, answer: r.value });
+            if (r?.status === 'fulfilled') answers.push({ rpc: index + 1, answer: r.value });
             else {
                 silent.push(index + 1);
-                firstError ??= r.reason;
+                firstError ??= r?.reason;
             }
         });
         const rejected = answers.find((a): a is { rpc: number; answer: { rejected: string } } => 'rejected' in a.answer);
-        if (rejected) return this.reject(rejected.answer.rejected, undefined, rpcs.length > 1 ? { rpc: rejected.rpc } : undefined);
-        if (silent.length > 0) return this.reject('rpc_error', firstError, { rpcs: silent });
+        if (rejected) throw this.contradict(rejected.answer.rejected, rpcs.length > 1 ? { rpc: rejected.rpc } : undefined);
+        if (answers.length < needed) return this.reject('rpc_error', firstError, { rpcs: silent });
         const readings = answers.map((a) => (a.answer as { reading: PriceReading }).reading);
         const agreed = agreeingPrice(readings);
         if (agreed) {
+            if (silent.length > 0) this.warnSilent(silent, firstError);
+            results.forEach((r, index) => {
+                if (r === undefined) void asks[index]!.then((answer) => this.judgeLate(index + 1, answer, readings), () => undefined);
+            });
             return agreed;
         }
-        return this.reject('rpc_disagreement', undefined, {
+        throw this.contradict('rpc_disagreement', {
             readings: answers.map((a, i) => ({ rpc: a.rpc, polUsd: formatFixed(readings[i]!.value, readings[i]!.decimals) })),
         });
+    }
+
+    /**
+     * An RPC answered after the refresh it belongs to took `readings` without it. If its answer contradicts them, the price
+     * is withdrawn, and the next refreshes wait for every RPC until one succeeds: a slow RPC is not outvoted either.
+     */
+    private judgeLate(rpc: number, answer: FeedAnswer, readings: readonly PriceReading[]): void {
+        const reason = 'rejected' in answer ? answer.rejected : agreeingPrice([...readings, answer.reading]) ? undefined : 'rpc_disagreement';
+        if (reason === undefined) return;
+        this.contradict(reason, { rpc });
+    }
+
+    /** An answer contradicts the others (or is unusable): withdraws the price and remembers it for the next refreshes. */
+    private contradict(reason: string, detail?: Record<string, unknown>): PriceUnavailableError {
+        this.contradiction = { reason };
+        return this.withdraw(reason, undefined, detail);
     }
 
     /**
@@ -206,8 +237,17 @@ export class ChainlinkPriceSource implements PriceSource {
         return age >= -PRICE_MAX_FUTURE_SKEW_SECONDS && age <= PRICE_MAX_AGE_SECONDS;
     }
 
-    /** The feed as one RPC reports it; throws when the RPC does not answer. */
+    /** The feed as one RPC reports it; throws when the RPC does not answer. No contract at the feed's address is an answer. */
     private async readOne(rpc: ChainClient, index: number): Promise<FeedAnswer> {
+        try {
+            return await this.readRound(rpc, index);
+        } catch (err) {
+            if (answeredNoData(err)) return { rejected: 'no_data' };
+            throw err;
+        }
+    }
+
+    private async readRound(rpc: ChainClient, index: number): Promise<FeedAnswer> {
         let decimals = this.feedDecimals.get(index);
         if (decimals === undefined) {
             decimals = await readFeedDecimals(rpc, this.feed);
@@ -232,14 +272,31 @@ export class ChainlinkPriceSource implements PriceSource {
         return { reading: { value: answer, decimals, source: 'chainlink', updatedAt: Number(updatedAt), reason: null } };
     }
 
+    /** A reading was taken although the RPCs `silent` (1-based positions) did not answer. */
+    private warnSilent(silent: readonly number[], err: unknown): void {
+        const now = monotonicMs(this.options.clock);
+        if (now - this.lastSilentWarningMonoMs < this.alertIntervalMs()) return;
+        this.lastSilentWarningMonoMs = now;
+        this.options.logger?.warn({ rpcs: silent, err }, 'Chainlink POL/USD read without every RPC; one more without an answer can make pricing unavailable');
+    }
+
+    private alertIntervalMs(): number {
+        return this.options.alertIntervalMs ?? 300_000;
+    }
+
     private reject(reason: string, err?: unknown, detail?: Record<string, unknown>): never {
+        throw this.withdraw(reason, err, detail);
+    }
+
+    /** Pricing is unavailable from now on, until a refresh succeeds. */
+    private withdraw(reason: string, err?: unknown, detail?: Record<string, unknown>): PriceUnavailableError {
         this.cached = undefined;
         this.feedDecimals.clear();
         this.options.metrics?.priceUnavailable.inc({ reason });
         this.options.metrics?.priceSource.set({ source: 'chainlink' }, 0);
         this.options.metrics?.polUsd.set(Number.NaN);
         const now = monotonicMs(this.options.clock);
-        if (now - this.lastAlertMonoMs >= (this.options.alertIntervalMs ?? 300_000)) {
+        if (now - this.lastAlertMonoMs >= this.alertIntervalMs()) {
             this.lastAlertMonoMs = now;
             this.options.logger?.error(
                 { alert: 'price_unavailable', reason, err, ...detail },
@@ -250,6 +307,6 @@ export class ChainlinkPriceSource implements PriceSource {
         }
         const error = new PriceUnavailableError(reason);
         this.rejected = { error, untilMonoMs: now + Math.min(this.options.cacheMs, PRICE_RETRY_MS) };
-        throw error;
+        return error;
     }
 }

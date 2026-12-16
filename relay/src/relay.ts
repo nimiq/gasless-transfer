@@ -213,8 +213,8 @@ export async function createRelay(deps: RelayDeps): Promise<Relay> {
         },
     });
     if (chain.rpcClients?.().length === 1 && (deployment.chainId === POLYGON_CHAIN_ID || deployment.chainId === AMOY_CHAIN_ID)) {
-        // Requeues, nonce_used failures, settlement, undoing a mined outcome, changes of
-        // the relay's nonce range and the POL/USD price need every configured RPC to confirm. That protects against
+        // Requeues, nonce_used failures, settlement, undoing a mined outcome and changes of
+        // the relay's nonce range need every configured RPC to confirm, the POL/USD price a majority. That protects against
         // one lying or lagging RPC only if there is another one to compare with: with one RPC, it decides alone.
         logger.warn(
             { chainId: deployment.chainId },

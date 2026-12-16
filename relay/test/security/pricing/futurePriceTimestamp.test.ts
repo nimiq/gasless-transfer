@@ -3,7 +3,7 @@
 // The price source reads the Chainlink feed through every RPC and reuses an agreed reading while it is fresh. A lying
 // RPC could report a round with a far-future updatedAt: such a reading would never look stale, so the price source
 // would keep reusing it after the liar stopped answering. The price source rejects it instead, and a rejected reading
-// makes pricing unavailable (PriceUnavailableError with the rejection reason) until every RPC reports a usable round.
+// makes pricing unavailable (PriceUnavailableError with the rejection reason) until no RPC reports an unusable round.
 import { describe, expect, it } from 'vitest';
 import { CHAINLINK_POL_USD_POLYGON } from '@nimiq/gasless-sdk/core';
 import type { ChainClient, ReadContractCall } from '../../../src/chain/types.js';
