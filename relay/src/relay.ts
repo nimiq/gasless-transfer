@@ -150,6 +150,8 @@ export async function createRelay(deps: RelayDeps): Promise<Relay> {
     const { deployment, gasTable, chain, signer, store, priceSource, logger, settings } = deps;
     const clock = deps.clock ?? systemClock;
     const metrics = deps.metrics ?? createMetrics();
+    // Unknown until the first readiness check: not an empty account.
+    metrics.polBalance.set(Number.NaN);
     const ctx = buildRelayContext(deployment, signer.address, chain, settings.recipientDenylist, settings.eip7702PermitDelegates);
     const registry = new OperationRegistry().register(transferOperation);
     const fees = new FeeEngine({
@@ -260,12 +262,14 @@ export async function createRelay(deps: RelayDeps): Promise<Relay> {
                 tokenDomains,
                 tokenImplementations,
                 rpcHistory,
+                metrics,
             }),
         clock,
         settings.readinessCacheMs ?? DEFAULT_READINESS_CACHE_MS,
     );
     const alerts = new AlertMonitor({
         readiness,
+        onCheck: () => txManager.checkIdle(),
         metrics,
         clock,
         logger,

@@ -67,8 +67,8 @@ export interface PipelineDeps {
      */
     readonly validationTimeoutMs?: number | undefined;
     /**
-     * `TxManager.viewHead()`: the head block of the transaction manager's last completed pass (undefined
-     * before the first one). Steps 6 to 8 read at a block at least as new; without it (or
+     * `TxManager.viewHead()`: the head block of the transaction manager's last completed pass, or while the relay is
+     * idle of the last readiness check (undefined before the first pass). Steps 6 to 8 read at a block at least as new; without it (or
      * before the first pass) the chain's latest block is the only bound.
      */
     readonly viewHead?: (() => bigint | undefined) | undefined;
@@ -653,8 +653,8 @@ export class SubmitPipeline {
                 try {
                     this.deps.onQueued?.(op.priority);
                 } catch (err) {
-                    // The request is stored: the answer stays 202, and the poll sends it.
-                    logger.warn({ err, requestId: id }, 'could not start the next pass at once; the request waits for the poll');
+                    // The request is stored: the answer stays 202, and the next poll or alert check sends it (TxManager.checkIdle).
+                    logger.warn({ err, requestId: id }, 'could not start the next pass at once; the request waits for the next poll or alert check');
                 }
                 return { statusCode: 202, body: { id, status: 'queued' } };
             }
