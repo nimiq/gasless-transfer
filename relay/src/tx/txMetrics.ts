@@ -87,7 +87,7 @@ export function txMetrics(registry: Registry): TxMetrics {
             'relay_unsettled_requests',
             'Provisional outcomes (mined, failed, expired) waiting to settle; more than a pass checks is reported as settle_backlog',
         ),
-        finalityLag: gauge(registry, 'relay_finality_lag_blocks', 'Blocks between head and the finalized tag (-1: tag unsupported)'),
+        finalityLag: gauge(registry, 'relay_finality_lag_blocks', 'Blocks between head and the finalized tag (-1: tag unsupported or not readable)'),
         requestRows: gauge(registry, 'relay_request_rows', 'Requests stored in the database (all states)'),
         requestsPruned: counter(registry, 'relay_requests_pruned_total', 'Settled requests deleted after the retention period', []),
     };

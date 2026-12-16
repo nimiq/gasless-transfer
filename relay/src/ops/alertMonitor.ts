@@ -98,11 +98,13 @@ export class AlertMonitor {
     /** Set by stop(): a check that is still delivering stops after the message in flight, so shutdown is not held up. */
     private stopped = false;
     private checking: Promise<void> | undefined;
+    private delivering: Promise<void> | undefined;
 
     constructor(private readonly options: AlertMonitorOptions) {}
 
     /**
-     * Checks every ALERT_CHECK_MS; a check never overlaps the previous one. The first check comes after one interval:
+     * Checks every ALERT_CHECK_MS; a check never overlaps the previous one, and none waits for the delivery of messages:
+     * an idle relay relies on the checks (TxManager.checkIdle). The first check comes after one interval:
      * at startup the transaction manager has not completed a pass yet, and a report of that moment would also be
      * the cached answer of /readyz for a while.
      */
@@ -112,7 +114,7 @@ export class AlertMonitor {
         const loop = (): void => {
             if (!this.running) return;
             this.timer = setTimeout(() => {
-                void this.check().finally(loop);
+                void this.evaluate().finally(loop);
             }, ALERT_CHECK_MS);
         };
         loop();
@@ -124,10 +126,16 @@ export class AlertMonitor {
         this.stopped = true;
         if (this.timer) clearTimeout(this.timer);
         await this.checking;
+        await this.delivering;
     }
 
-    /** One check; never rejects. Concurrent calls share the running check. */
-    check(): Promise<void> {
+    /** One check and the delivery of its messages; never rejects. Concurrent calls share the running check. */
+    async check(): Promise<void> {
+        await this.evaluate();
+        await this.delivering;
+    }
+
+    private evaluate(): Promise<void> {
         this.checking ??= this.run()
             .catch((err: unknown) => {
                 this.options.logger.error({ err }, 'alert check failed');
@@ -146,7 +154,9 @@ export class AlertMonitor {
         for (const t of transitions) this.log(t);
         if (!this.options.send) return;
         if (transitions.length > 0) this.enqueue(this.message(transitions));
-        await this.flush(this.options.send);
+        this.delivering ??= this.flush(this.options.send).finally(() => {
+            this.delivering = undefined;
+        });
     }
 
     /**
@@ -350,22 +360,29 @@ export class AlertMonitor {
 
     private enqueue(text: string): void {
         this.outbox.push(text);
-        if (this.outbox.length > ALERT_OUTBOX_MAX) {
-            this.outbox.shift();
-            this.options.logger.warn({ kept: ALERT_OUTBOX_MAX }, 'alert outbox full; dropped the oldest undelivered message');
-        }
+        this.boundOutbox();
+    }
+
+    private boundOutbox(): void {
+        if (this.outbox.length <= ALERT_OUTBOX_MAX) return;
+        this.outbox.shift();
+        this.options.logger.warn({ kept: ALERT_OUTBOX_MAX }, 'alert outbox full; dropped the oldest undelivered message');
     }
 
     /** Posts the outbox in order; stops at the first failure, or once stopped, and keeps the rest for the next check. */
     private async flush(send: AlertSend): Promise<void> {
-        while (this.outbox.length > 0 && !this.stopped) {
+        while (!this.stopped) {
+            // Taken out while it is posted: a check meanwhile may add messages and drop the oldest one.
+            const text = this.outbox.shift();
+            if (text === undefined) return;
             try {
-                await send(this.outbox[0]!);
+                await send(text);
             } catch (err) {
+                this.outbox.unshift(text);
+                this.boundOutbox();
                 this.options.logger.warn({ err, pending: this.outbox.length }, 'alert delivery failed; retrying at the next check');
                 return;
             }
-            this.outbox.shift();
         }
     }
 }

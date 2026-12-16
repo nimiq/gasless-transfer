@@ -9,7 +9,7 @@ import { toRequestState } from '../../src/http/app.js';
 import { fingerprintOf } from '../../src/pipeline/pipeline.js';
 import { transferOperation, zSubmitTransferBody } from '../../src/operations/transfer.js';
 import { OperationRegistry, PRIORITY_EXIT, PRIORITY_NORMAL } from '../../src/operations/types.js';
-import { HEAD_WATCH_MS, HEAD_WATCH_WINDOW_MS, TxManager, WAKE_MIN_GAP_MS } from '../../src/tx/txManager.js';
+import { HEAD_WATCH_MS, HEAD_WATCH_WINDOW_MS, IDLE_FINALITY_WAIT_MS, TxManager, WAKE_MIN_GAP_MS } from '../../src/tx/txManager.js';
 import { GWEI } from '../helpers/fakeChain.js';
 import {
     CONTRACT,
@@ -592,6 +592,109 @@ describe('an idle relay', () => {
         await h.relay.alerts.check();
         await vi.advanceTimersByTimeAsync(HOUR_MS);
         expect(passes).toHaveBeenCalledTimes(1);
+    });
+
+    it('accepts submissions again once a readiness check sees that finality recovered, without an alert check', async () => {
+        h.chain.mineBlocks(1000, { timestampDelta: 0 });
+        h.chain.finalized = h.chain.head.number - 700n;
+        const passes = await idle();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(h.relay.txManager.cannotSend()).toMatch(/^finality_lag: /);
+
+        passes.mockClear();
+        h.chain.finalized = h.chain.head.number;
+        await h.relay.readiness();
+        await vi.advanceTimersByTimeAsync(WAKE_MIN_GAP_MS);
+        expect(h.relay.txManager.cannotSend()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(passes).toHaveBeenCalledTimes(1);
+        await queue({ mode: 'none' });
+    });
+
+    it('does not hold up a readiness check for a finalized block that does not come, and counts its late answer', async () => {
+        h.chain.mineBlocks(1000, { timestampDelta: 0 });
+        h.chain.finalized = h.chain.head.number;
+        await idle();
+        const getBlock = h.chain.getBlock.bind(h.chain);
+        let answer = (_block: BlockInfo): void => undefined;
+        h.chain.getBlock = (tag) => (tag === 'finalized' ? new Promise<BlockInfo>((resolve) => { answer = resolve; }) : getBlock(tag));
+        const report = h.relay.readiness();
+        await vi.advanceTimersByTimeAsync(IDLE_FINALITY_WAIT_MS);
+        expect((await report).ready).toBe(true);
+
+        h.chain.getBlock = getBlock;
+        h.chain.finalized = h.chain.head.number - 700n;
+        answer(await getBlock('finalized'));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.relay.txManager.health().reasons).toEqual([expect.stringMatching(/^finality_lag: /)]);
+    });
+
+    describe('with a finality read still under way from a readiness check', () => {
+        let answer: (block: BlockInfo) => void;
+        let passes: Awaited<ReturnType<typeof idle>>;
+        beforeEach(async () => {
+            h.chain.mineBlocks(1000, { timestampDelta: 0 });
+            h.chain.finalized = h.chain.head.number;
+            passes = await idle();
+            const getBlock = h.chain.getBlock.bind(h.chain);
+            h.chain.getBlock = (tag) => (tag === 'finalized' ? new Promise<BlockInfo>((resolve) => { answer = resolve; }) : getBlock(tag));
+            const report = h.relay.readiness();
+            await vi.advanceTimersByTimeAsync(IDLE_FINALITY_WAIT_MS);
+            await report;
+            h.chain.getBlock = getBlock;
+            // Past the readiness cache.
+            h.clock.advance(6);
+        });
+
+        async function onePass(): Promise<void> {
+            h.relay.txManager.wake();
+            await vi.advanceTimersByTimeAsync(WAKE_MIN_GAP_MS);
+            expect(passes).toHaveBeenCalledTimes(1);
+        }
+
+        it('reads the finalized block anew in the checks after a pass', async () => {
+            await onePass();
+            h.chain.finalized = h.chain.head.number - 700n;
+            const report = await h.relay.readiness();
+            expect(report.checks.txManager?.reasons).toEqual([expect.stringMatching(/^finality_lag: /)]);
+        });
+
+        it('ignores its answer after a pass', async () => {
+            await onePass();
+            const block = await h.chain.getBlock('finalized');
+            answer({ ...block, number: block.number - 700n });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(h.relay.txManager.health().reasons).toEqual([]);
+            await vi.advanceTimersByTimeAsync(HOUR_MS);
+            expect(passes).toHaveBeenCalledTimes(1);
+        });
+
+        it('shows no lag, not an unreadable tag, when the answer is above the head of the check', async () => {
+            h.chain.mineBlocks(3, { timestampDelta: 2 });
+            h.chain.finalized = h.chain.head.number;
+            answer(await h.chain.getBlock('finalized'));
+            await vi.advanceTimersByTimeAsync(0);
+            expect(await metric('relay_finality_lag_blocks')).toBe('0');
+            expect(passes).not.toHaveBeenCalled();
+        });
+    });
+
+    it('shows in the metric that the finalized block could not be read', async () => {
+        await idle();
+        expect(await metric('relay_finality_lag_blocks')).not.toBe('-1');
+        h.chain.finalized = 'unsupported';
+        await h.relay.readiness();
+        expect(await metric('relay_finality_lag_blocks')).toBe('-1');
+    });
+
+    it('starts no pass once stopped, and its last pass ages', async () => {
+        const passes = await idle();
+        await h.relay.txManager.stop();
+        h.clock.advance(61);
+        await h.relay.readiness();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(passes).not.toHaveBeenCalled();
+        expect(h.relay.txManager.health().reasons).toEqual([expect.stringMatching(/^pass_stale: /)]);
     });
 
     // One answer of the first RPC that the next one corrects, as of a lagging or broken node behind a load balancer.
