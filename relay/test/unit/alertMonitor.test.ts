@@ -370,6 +370,57 @@ describe('alert monitor', () => {
         }
     });
 
+    describe('while a message is being posted', () => {
+        afterEach(() => { vi.useRealTimers(); });
+
+        /** A started monitor whose first message stays in flight until `end` is called; the later ones are delivered at once. */
+        function slowWebhook() {
+            vi.useFakeTimers();
+            const delivered: string[] = [];
+            let end = (_err?: Error): void => undefined;
+            const first = new Promise<void>((resolve, reject) => { end = (err) => (err ? reject(err) : resolve()); });
+            let posts = 0;
+            const t = setup({
+                send: async (text) => {
+                    posts += 1;
+                    if (posts === 1) await first;
+                    delivered.push(text);
+                },
+            });
+            t.monitor.start();
+            /** A low balance for two checks, then a good one for two: one firing and one resolved message. */
+            const round = async (): Promise<void> => {
+                t.state.wei = parseEther('0.4');
+                await vi.advanceTimersByTimeAsync(2 * ALERT_CHECK_MS);
+                t.state.wei = parseEther('1');
+                await vi.advanceTimersByTimeAsync(2 * ALERT_CHECK_MS);
+            };
+            return { t, delivered, end, round };
+        }
+
+        it('checks on time, and delivers the later messages after it', async () => {
+            const { t, delivered, end, round } = slowWebhook();
+            await round();
+            expect(t.transitions().map((l) => l.alertState)).toEqual(['firing', 'resolved']);
+            expect(delivered).toEqual([]);
+            end();
+            await vi.advanceTimersByTimeAsync(0);
+            expect(delivered).toEqual([expect.stringContaining('WARNING pol_low'), expect.stringContaining('RESOLVED pol_low')]);
+            await t.monitor.stop();
+        });
+
+        it('keeps the outbox bounded when that delivery fails', async () => {
+            const { t, delivered, end, round } = slowWebhook();
+            for (let i = 0; i < ALERT_OUTBOX_MAX / 2 + 1; i++) await round();
+            end(new Error('the alert webhook answered HTTP 502'));
+            await vi.advanceTimersByTimeAsync(0);
+            expect(delivered).toEqual([]);
+            await vi.advanceTimersByTimeAsync(ALERT_CHECK_MS);
+            expect(delivered).toHaveLength(ALERT_OUTBOX_MAX);
+            await t.monitor.stop();
+        });
+    });
+
     it('only logs when no webhook is configured', async () => {
         const t = setup({ send: null });
         t.state.wei = parseEther('0.1');

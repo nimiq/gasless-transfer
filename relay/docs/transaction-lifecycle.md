@@ -184,13 +184,13 @@ While there is a reason, new submissions answer 503 `unavailable` and nothing is
 | `insufficient_funds` | reasons | The last broadcast failed with insufficient funds. |
 | `gas_budget` | reasons | The lifetime gas exposure reached `RELAY_TOTAL_GAS_BUDGET_POL`, or an increase was refused this pass (see [Durable aggregate gas budget](../README.md#durable-aggregate-gas-budget)). Operator review is required; funding the relay does not clear it. |
 | `nonce_gap` | reasons | The chain's latest nonce has stayed below the lowest in-flight relay nonce for `RELAY_NONCE_GAP_BLOCKS`. |
-| `finality_lag` | reasons | The `finalized` tag is more than `RELAY_MAX_FINALITY_LAG_BLOCKS` (default 600) behind head. |
+| `finality_lag` | reasons | The `finalized` tag is more than `RELAY_MAX_FINALITY_LAG_BLOCKS` (default 600) behind head, in the last pass or, while the relay is idle, at the last readiness check. That check waits at most 1 second for the finalized block; a later answer still counts, unless a pass ran meanwhile. The first check that sees finality recovered starts the pass that clears it. While the finalized block cannot be read, a lag seen before stays. |
 | `stalled` | reasons | Requests wait to be sent (queued and not held by their spend cap, or in flight and not held at it) but no relay transaction was broadcast, sped up or included, and no queued request ended in its check before the broadcast, for `RELAY_STUCK_AFTER_BLOCKS` (default 150). The clock starts when such work appears. |
 | `backlog` | degraded | The oldest queued request that can be sent has waited longer than `RELAY_STUCK_AFTER_BLOCKS`. The relay is working, but it cannot keep up. |
 | `held_at_cap` | degraded | At least one request, queued or in flight, waits because gas prices are above what its fee covers (spend cap). It is sent when the price falls, cancelled when others wait behind it, or ends at its deadline. |
 | `settle_backlog` | degraded | More provisional outcomes wait to settle than a pass checks (32). Each is still checked in turn; settlements take longer, and their secrets stay stored until then. Usually an RPC that does not answer, lags, or holds settlements back (see "Several RPCs"). |
 
-`viewHead()` returns the head block number of the last completed pass. Backlog and spend-cap holds are degraded conditions; failure to make progress can make the relay unready.
+`viewHead()` returns the head block number of the last completed pass or, while the relay is idle, of the last readiness check. Backlog and spend-cap holds are degraded conditions; failure to make progress can make the relay unready.
 
 ## RPC configuration
 
@@ -220,7 +220,7 @@ window = 2 × (7200 + RELAY_UNKNOWN_NONCE_GRACE_BLOCKS
 | `relay_decision_waits_total{decision}` | ALERT: a decision waited longer than `RELAY_STUCK_AFTER_BLOCKS` for every RPC to confirm or for evidence (`requeue`, `nonce_evidence`, `receipt`, `outcome`, `settle`). Check the RPCs; the ALERT log line names an RPC that does not answer. |
 | `relay_unsettled_requests` | Provisional outcomes (`mined`, `failed`, `expired`) that wait to settle. Above 32 the relay reports `settle_backlog` (degraded). Alert on steady growth: an RPC holds settlements back. |
 | `relay_price_unavailable_total{reason}` | Oracle rejection; `rpc_disagreement` when prices differ by more than 10 %, `rpc_error` when fewer than a majority of the providers answer. |
-| `relay_finality_lag_blocks` | Head minus the `finalized` tag, or -1 if the tag is unsupported. |
+| `relay_finality_lag_blocks` | Head minus the `finalized` tag, or -1 if the tag is unsupported or could not be read. |
 | `relay_rpc_history_unavailable{rpc}` | ALERT when 1: the RPC (position in `RELAY_RPC_URLS`) refused the state of older blocks in the last check it answered (see [RPC configuration](#rpc-configuration)); the relay is degraded. |
 | `relay_request_rows`, `relay_requests_pruned_total` | Stored requests and deletions by retention. |
 
