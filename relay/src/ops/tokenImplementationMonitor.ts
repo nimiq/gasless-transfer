@@ -144,22 +144,23 @@ export const DEFAULT_RETRY_DELAYS_MS: readonly number[] = [1_000, 3_000];
  * starts once the other RPCs decided the check.
  */
 const RETRY_WINDOW_MS = 8_000;
-/** Interval of the periodic check while every token is verified. */
-const CHECK_INTERVAL_MS = 30_000;
-/** First interval after a periodic check that held a token; it doubles with each further such check, up to CHECK_INTERVAL_MS. */
+/** Delay of the first recheck of a held token; it doubles with each further one, up to MAX_RECHECK_MS. */
 const HELD_RECHECK_MS = 5_000;
-/** An observation older than this holds the token (monotonic clock). */
-const MAX_OBSERVATION_AGE_MS = 120_000;
+const MAX_RECHECK_MS = 30_000;
+/**
+ * All tokens are checked again this often, also while one is held: between broadcasts nothing else notices that a
+ * verified token changed or that too few RPCs answer to confirm the pins, and a transfer accepted then could not be sent.
+ */
+export const VERIFIED_RECHECK_MS = 300_000;
 /**
  * While a token stays held, its diagnostics are logged again when they change, and at least this often. Those of checks
  * that passed without every RPC are logged at most this often.
  */
 const HELD_LOG_REPEAT_MS = 300_000;
 
-/** The delay before the next periodic check after `failedChecks` consecutive checks that held a token. */
-export function nextCheckDelayMs(failedChecks: number): number {
-    if (failedChecks <= 0) return CHECK_INTERVAL_MS;
-    return Math.min(CHECK_INTERVAL_MS, HELD_RECHECK_MS * 2 ** Math.min(failedChecks - 1, 16));
+/** The delay before the next recheck after `failedRechecks` consecutive ones that left a token held. */
+export function recheckDelayMs(failedRechecks: number): number {
+    return Math.min(MAX_RECHECK_MS, HELD_RECHECK_MS * 2 ** Math.min(failedRechecks, 16));
 }
 
 /** One check of one token over every RPC. */
@@ -185,7 +186,6 @@ interface CheckRun {
 interface State {
     readonly pin: TokenImplementationPin;
     ok: boolean;
-    lastCheckMonoMs: number | null;
     /**
      * The freshness floor: every RPC's head must be at least this. The reviewed block at first; after each confirmed
      * check, the lowest head that check confirmed, if that is higher. Never lowered.
@@ -223,19 +223,21 @@ export interface TokenImplementationMonitorOptions {
 export class TokenImplementationMonitor {
     private readonly states: Map<string, State>;
     private readonly retryDelaysMs: readonly number[];
+    /** The next check of all tokens. */
     private timer: NodeJS.Timeout | undefined;
+    /** The next recheck of the held tokens. */
+    private heldTimer: NodeJS.Timeout | undefined;
+    private rechecking = false;
     private running = false;
-    private checking: Promise<void> | undefined;
     private lastCheckAtMs: number | null = null;
-    /** Consecutive periodic checks after which a token was held (the next one comes sooner, see nextCheckDelayMs). */
-    private failedChecks = 0;
+    /** Consecutive rechecks that left a token held (see recheckDelayMs). */
+    private failedRechecks = 0;
 
     constructor(private readonly options: TokenImplementationMonitorOptions) {
         this.retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS;
         this.states = new Map(options.pins.tokens.map((pin) => [pin.address.toLowerCase(), {
-            pin, ok: false, lastCheckMonoMs: null, lastHead: options.pins.reviewedBlock, contradicting: new Map<number, ImplementationCheckDiagnostic>(),
+            pin, ok: false, lastHead: options.pins.reviewedBlock, contradicting: new Map<number, ImplementationCheckDiagnostic>(),
         }]));
-        // Scrapes recompute freshness even if the periodic monitor has stopped.
         options.metrics?.watchTokenImplementations(() => [...this.states.values()].map((state) => ({
             token: state.pin.address, unavailable: this.tokenUnavailable(state.pin.address) !== undefined,
         })));
@@ -243,7 +245,7 @@ export class TokenImplementationMonitor {
 
     tokenUnavailable(token: Address): string | undefined {
         const state = this.states.get(token.toLowerCase());
-        if (!state || !state.ok || state.lastCheckMonoMs === null || monotonicMs(this.options.clock) - state.lastCheckMonoMs > MAX_OBSERVATION_AGE_MS) {
+        if (!state?.ok) {
             return 'Token implementation verification is unavailable or differs from the reviewed pins; relaying is held pending verification';
         }
         return undefined;
@@ -324,6 +326,7 @@ export class TokenImplementationMonitor {
             }
             if (contradicts && run.ended) {
                 logger.error({ alert: 'token_implementation_unavailable', token: state.pin.address, failures: [diagnostic] }, 'ALERT: an RPC contradicts the token implementation pins after the check passed without its answer; all authorization modes are held until the next check');
+                this.scheduleRecheck();
             }
             return false;
         }
@@ -332,8 +335,6 @@ export class TokenImplementationMonitor {
     private async read(state: State): Promise<boolean> {
         const { chain, clock, logger } = this.options;
         const { pin } = state;
-        // The observation's age counts from the start of the check: its first reads can be up to the retry window
-        // older than its end.
         const rpcs = rpcClientsOf(chain);
         const known = new Map(state.contradicting);
         const needed = rpcMajority(rpcs.length);
@@ -394,33 +395,60 @@ export class TokenImplementationMonitor {
             state.lastFailureKey = key;
             state.ok = false;
         }
-        state.lastCheckMonoMs = run.startedMonoMs;
         this.lastCheckAtMs = clock.nowMs();
+        this.scheduleRecheck();
         return state.ok;
     }
 
+    /** Checks every token. A token whose check is under way is not checked twice (checkToken). */
     check(): Promise<void> {
-        this.checking ??= Promise.all([...this.states.values()].map((state) => this.checkToken(state.pin.address))).then((verified) => {
-            this.failedChecks = verified.every(Boolean) ? 0 : this.failedChecks + 1;
-        }).finally(() => { this.checking = undefined; });
-        return this.checking;
+        return this.checkAll([...this.states.values()]);
     }
 
-    /** Checks every CHECK_INTERVAL_MS, and sooner while a token is held (nextCheckDelayMs). */
+    private async checkAll(states: readonly State[]): Promise<void> {
+        await Promise.all(states.map((state) => this.checkToken(state.pin.address)));
+    }
+
+    /**
+     * From now on checks every token every VERIFIED_RECHECK_MS, and a held one sooner (scheduleRecheck). What keeps a
+     * transfer from being sent against changed code is the check before every call broadcast (checkToken), not these.
+     */
     start(): void {
         if (this.running) return;
         this.running = true;
         const loop = (): void => {
             if (!this.running) return;
-            this.timer = setTimeout(() => { void this.check().finally(loop); }, nextCheckDelayMs(this.failedChecks));
+            this.timer = setTimeout(() => { void this.check().finally(loop); }, VERIFIED_RECHECK_MS);
         };
         loop();
+        this.scheduleRecheck();
+    }
+
+    private held(): State[] {
+        return [...this.states.values()].filter((state) => !state.ok);
+    }
+
+    /**
+     * Rechecks the held tokens until none is: admission refuses the requests whose broadcast would check them. One
+     * recheck at a time; its end sets the next timer.
+     */
+    private scheduleRecheck(): void {
+        if (!this.running || this.rechecking || this.heldTimer !== undefined || this.held().length === 0) return;
+        this.heldTimer = setTimeout(() => {
+            this.heldTimer = undefined;
+            this.rechecking = true;
+            void this.checkAll(this.held()).finally(() => {
+                this.rechecking = false;
+                this.failedRechecks = this.held().length > 0 ? this.failedRechecks + 1 : 0;
+                this.scheduleRecheck();
+            });
+        }, recheckDelayMs(this.failedRechecks));
     }
 
     async stop(): Promise<void> {
         this.running = false;
         if (this.timer) clearTimeout(this.timer);
-        await this.checking;
+        if (this.heldTimer) clearTimeout(this.heldTimer);
         await Promise.all([...this.states.values()].map((state) => state.checking));
     }
 }

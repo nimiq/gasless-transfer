@@ -43,7 +43,7 @@ groups:
         labels:
           severity: critical
         annotations:
-          summary: Token implementation is unverified, changed or stale
+          summary: Token implementation is unverified or changed
           description: All authorization modes are held; review proxy, slot and implementation evidence before editing pins.
       - alert: RelayRpcHistoryUnavailable
         expr: relay_rpc_history_unavailable > 0
@@ -55,9 +55,12 @@ groups:
           summary: An RPC does not serve the state of older blocks the relay needs
           description: Decisions that locate the use of an intent nonce wait. Replace the RPC at this position in RELAY_RPC_URLS with one that serves the history window.
       - alert: RelayRpcHeadLagging
-        # 5 Polygon blocks are about RELAY_MIN_SECONDS_TO_BROADCAST (default 10 s); 2 minutes outlast a provider hiccup.
+        # 5 Polygon blocks are about RELAY_MIN_SECONDS_TO_BROADCAST (default 10 s). An idle relay reads the heads of the RPCs
+        # after the first only every 5 minutes, with the token implementation check, and the value stands in between: 7
+        # minutes take two such reads in a row, so a provider hiccup does not fire. Without RELAY_TOKEN_PINS_FILE only the RPC
+        # history check reads them: use a `for` above RELAY_RPC_HISTORY_CHECK_SECONDS there (default 600 s: e.g. 12m).
         expr: relay_rpc_head_lag_blocks > 5
-        for: 2m
+        for: 7m
         labels:
           severity: warning
         annotations:
