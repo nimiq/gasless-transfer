@@ -228,6 +228,11 @@ const HEAD_STALE_AFTER_SECONDS = 60;
  */
 const HEAD_JUMP_SLACK_BLOCKS = 16n;
 /**
+ * A readiness check of an idle relay waits at most this long for the finalized block (observeHead): an RPC that hangs on
+ * that read must not make a healthy relay look down to a probe.
+ */
+export const IDLE_FINALITY_WAIT_MS = 1_000;
+/**
  * A wake-up (see wake) starts a pass no sooner than this long after the previous pass ended (and never later than the
  * poll would): new requests cannot make the passes, and their RPC reads, run back to back.
  */
@@ -412,6 +417,8 @@ export class TxManager {
     private idle = false;
     /** When a pass became due again after the relay was idle (monotonic clock). */
     private resumedMonoMs = Number.NEGATIVE_INFINITY;
+    /** The finality read of a readiness check, while it is under way (observeHead). */
+    private idleFinality: Promise<void> | undefined;
     /** Passes started (the settlement round-robin counts in passes). */
     private passes = 0;
     /**
@@ -695,6 +702,8 @@ export class TxManager {
 
     async stop(): Promise<void> {
         this.running = false;
+        // Without the loop no pass may start (observeHead), and the last one ages (passAgeMs).
+        this.idle = false;
         if (this.timer) clearTimeout(this.timer);
         this.timer = undefined;
         if (this.headWatch) clearTimeout(this.headWatch);
@@ -785,6 +794,8 @@ export class TxManager {
     private schedule(delayMs: number): void {
         if (this.idle) {
             this.idle = false;
+            // Its answer no longer counts (observeFinality): the checks after the pass must not wait for it.
+            this.idleFinality = undefined;
             this.resumedMonoMs = monotonicMs(this.deps.clock);
         }
         const due = performance.now() + delayMs;
@@ -920,6 +931,7 @@ export class TxManager {
      * behind it, and submissions are validated at it or later (viewHead). Otherwise the passes judge their own. If the head
      * is doubted (old, finality lags behind it, or it jumped), a pass starts at once and decides from its own reads, so that
      * one wrong answer does not stop admission until the next check. A head that jumped is not taken over before that.
+     * Waits at most IDLE_FINALITY_WAIT_MS for the finalized block; a later answer still counts, unless a pass ran meanwhile.
      */
     async observeHead(head: BlockInfo): Promise<void> {
         if (!this.idle) return;
@@ -931,15 +943,42 @@ export class TxManager {
             this.scheduleSoon();
             return;
         }
+        if (this.idleFinality === undefined) {
+            const read = this.observeFinality(head).finally(() => {
+                if (this.idleFinality === read) this.idleFinality = undefined;
+            });
+            this.idleFinality = read;
+        }
+        let timer: NodeJS.Timeout | undefined;
+        const waited = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, IDLE_FINALITY_WAIT_MS);
+        });
+        await Promise.race([this.idleFinality, waited]);
+        clearTimeout(timer);
+    }
+
+    /**
+     * Judges how far the finalized block is behind `head` while the relay is idle. A pass starts if it lags, and also if
+     * the relay is unready for a lag that is gone: only a pass clears that, and admission refuses the requests that
+     * would start one. A finalized block that could not be read shows neither.
+     */
+    private async observeFinality(head: BlockInfo): Promise<void> {
         const passes = this.passes;
         const { finalizedTag } = await this.finality(head);
         // A pass that started meanwhile judges its own view.
-        if (!this.idle || this.passes !== passes || finalizedTag === undefined) return;
-        this.txm.finalityLag.set(Number(head.number - finalizedTag));
+        if (!this.idle || this.passes !== passes) return;
+        this.setFinalityGauge(head, finalizedTag);
+        if (finalizedTag === undefined) return;
         const lag = this.finalityLagReason(head, finalizedTag);
-        if (lag === undefined) return;
-        this.healthReasons = [...this.healthReasons.filter((r) => !r.startsWith('finality_lag:')), lag];
+        const others = this.healthReasons.filter((r) => !r.startsWith('finality_lag:'));
+        if (lag === undefined && others.length === this.healthReasons.length) return;
+        if (lag !== undefined) this.healthReasons = [...others, lag];
         this.scheduleSoon();
+    }
+
+    /** A finalized block read later than `head` can be above it: no lag, and not the -1 of an unreadable tag. */
+    private setFinalityGauge(head: BlockInfo, finalizedTag: bigint | undefined): void {
+        this.txm.finalityLag.set(finalizedTag === undefined ? -1 : Math.max(0, Number(head.number - finalizedTag)));
     }
 
     private setViewHead(head: BlockInfo): void {
@@ -3331,7 +3370,7 @@ export class TxManager {
         metrics.queueDepth.set(queued.length);
         metrics.txInFlight.set(submitted.length);
         this.txm.requestRows.set(store.countRequests());
-        this.txm.finalityLag.set(view.finalizedTag !== undefined ? Number(head.number - view.finalizedTag) : -1);
+        this.setFinalityGauge(head, view.finalizedTag);
         this.txm.nonceGap.set(this.gap ? 1 : 0);
 
         const reasons: string[] = [];
@@ -3356,7 +3395,11 @@ export class TxManager {
                 `stalled: ${sendable.length} queued and ${moving.length} in-flight requests wait, but no relay transaction was broadcast, sped up or included for ${head.number - this.progressBlock} blocks`,
             );
         }
-        const finalityLag = this.finalityLagReason(head, view.finalizedTag);
+        // A finalized block that could not be read does not show that an earlier lag is gone.
+        const finalityLag =
+            view.finalizedTag === undefined
+                ? this.healthReasons.find((r) => r.startsWith('finality_lag:'))
+                : this.finalityLagReason(head, view.finalizedTag);
         if (finalityLag !== undefined) reasons.push(finalityLag);
         let oldest: bigint | undefined;
         for (const r of sendable) {
