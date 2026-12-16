@@ -95,7 +95,7 @@ export class AlertMonitor {
     private readonly outbox: string[] = [];
     private timer: NodeJS.Timeout | undefined;
     private running = false;
-    /** Set by stop(): a check that is still delivering stops after the message in flight, so shutdown is not held up. */
+    /** Set by stop(): a delivery under way ends after the message in flight, so shutdown is not held up. */
     private stopped = false;
     private checking: Promise<void> | undefined;
     private delivering: Promise<void> | undefined;
