@@ -442,6 +442,8 @@ describe('health, readiness, metrics', () => {
         await h.relay.txManager.tick();
         h.chain.mine();
         await h.relay.txManager.tick();
+        // The readiness check reads the balance.
+        await h.relay.readiness();
         // Only the internal listener serves /metrics.
         expect((await get('/metrics', { remoteAddress: '10.0.0.9' })).statusCode).toBe(404);
         const res = await h.relay.opsApp.inject({ method: 'GET', url: '/metrics' });

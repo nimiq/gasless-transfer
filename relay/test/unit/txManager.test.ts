@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeFunctionData, encodeErrorResult, keccak256, parseTransaction, type Hex } from 'viem';
 import { gaslessTransferAbi } from '@nimiq/gasless-sdk/core';
 import type { OperationName } from '@nimiq/gasless-sdk/relay';
+import type { BlockInfo } from '../../src/chain/types.js';
 import { createLocalSigner } from '../../src/chain/signer.js';
 import { FeeEngine } from '../../src/fees/feeEngine.js';
 import { toRequestState } from '../../src/http/app.js';
@@ -275,7 +276,7 @@ describe('wake-up on a new request', () => {
         });
         const t = await queue({ mode: 'none' });
         expect(state(t.id).status).toBe('queued');
-        expect(h.logs.text()).toContain('the request waits for the poll');
+        expect(h.logs.text()).toContain('the request waits for the next poll or alert check');
     });
 
     it('runs the passes of many wake-ups one at a time, at least WAKE_MIN_GAP_MS apart', async () => {
@@ -444,6 +445,301 @@ describe('wake-up on a new request', () => {
         tm.wake();
         await vi.waitFor(() => expect(passes.ends).toHaveLength(2), { timeout: WAKE_MIN_GAP_MS + 1000, interval: 10 });
         expectGaps(passes);
+    });
+});
+
+// While the relay follows nothing on the chain, no pass runs: a new request starts one. Meanwhile the alert monitor's check
+// (AlertMonitor, every minute) reads the balance and the age of the head block.
+describe('an idle relay', () => {
+    const POLL_MS = TEST_TX_SETTINGS.pollIntervalMs;
+    const HOUR_MS = 3_600_000;
+
+    beforeEach(async () => {
+        await h.close();
+        h = await createHarness({ settings: { readinessIncludesTxManager: true } });
+        await h.relay.txManager.recover();
+        vi.useFakeTimers();
+        h.chain.setAllowance(USDC, USER_ADDRESS, CONTRACT, 10n ** 12n);
+    });
+    afterEach(() => { vi.useRealTimers(); });
+
+    /** Starts the loop, runs its first pass and returns the spy that counts the following ones. */
+    async function idle() {
+        h.relay.txManager.start();
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+        expect(h.relay.txManager.lastTickError).toBeUndefined();
+        return vi.spyOn(h.relay.txManager, 'tick');
+    }
+
+    /** `seconds` pass on the relay's clock and on the chain. */
+    function timePasses(seconds: number): void {
+        h.clock.advance(seconds);
+        h.chain.mine({ timestampDelta: seconds });
+    }
+
+    const metric = async (name: string) => (await h.metrics.registry.metrics()).match(new RegExp(`^${name} (.*)$`, 'm'))?.[1];
+
+    it('runs no pass, and stays ready', async () => {
+        const passes = await idle();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        timePasses(3600);
+        expect(passes).not.toHaveBeenCalled();
+        expect(h.relay.txManager.health()).toMatchObject({ ok: true, reasons: [] });
+        expect((await h.relay.readiness()).ready).toBe(true);
+    });
+
+    it('sends a new request at once, polls until its outcome is settled, and is idle again', async () => {
+        const passes = await idle();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        timePasses(3600);
+        const t = await queue({ mode: 'none' });
+        // The pass for it has not run yet: the last one is an hour old, but none was due meanwhile.
+        expect(h.relay.txManager.cannotSend()).toBeUndefined();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.chain.broadcasts).toHaveLength(1);
+        // Past the head watch, only the poll starts passes.
+        await vi.advanceTimersByTimeAsync(HEAD_WATCH_WINDOW_MS + POLL_MS);
+        passes.mockClear();
+        await vi.advanceTimersByTimeAsync(5 * POLL_MS);
+        expect(passes).toHaveBeenCalledTimes(5);
+
+        h.chain.mine();
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+        expect(state(t.id).status).toBe('mined');
+        passes.mockClear();
+        await vi.advanceTimersByTimeAsync(5 * POLL_MS);
+        expect(passes).toHaveBeenCalledTimes(5);
+
+        h.chain.mineBlocks(16);
+        h.chain.finalized = h.chain.head.number;
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+        expect(state(t.id).status).toBe('confirmed');
+        passes.mockClear();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(passes).not.toHaveBeenCalled();
+    });
+
+    it('repeats a failed pass at the poll until one succeeds', async () => {
+        h.chain.failing.add('getBlock');
+        h.relay.txManager.start();
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+        expect(h.relay.txManager.lastTickError).toBeDefined();
+        h.chain.failing.clear();
+        const passes = vi.spyOn(h.relay.txManager, 'tick');
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(passes).toHaveBeenCalledTimes(1);
+        expect(h.relay.txManager.health().ok).toBe(true);
+    });
+
+    it('reports a pass that is due but does not end as stale', async () => {
+        await idle();
+        timePasses(3600);
+        h.chain.getBlock = () => new Promise(() => undefined);
+        h.relay.txManager.wake();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.relay.txManager.health().ok).toBe(true);
+        h.clock.advance(61);
+        expect(h.relay.txManager.health().reasons).toEqual([expect.stringMatching(/^pass_stale: /)]);
+    });
+
+    it('refuses submissions from the alert check that sees an old head block until a check or its pass sees a current one', async () => {
+        const passes = await idle();
+        h.clock.advance(61);
+        await h.relay.alerts.check();
+        // The passes that check the answer see the same.
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(passes).toHaveBeenCalledTimes(2);
+        passes.mockClear();
+        expect(h.relay.txManager.health().reasons).toEqual([expect.stringMatching(/^head_stale: /)]);
+        const refused = await buildTransfer(h, { mode: 'none' });
+        await expect(h.relay.pipeline.submit(transferOperation, refused.body)).rejects.toMatchObject({ code: 'unavailable' });
+
+        h.clock.advance(61);
+        h.chain.mine({ timestampDelta: 122 });
+        await h.relay.alerts.check();
+        expect(h.relay.txManager.health().ok).toBe(true);
+        expect(passes).not.toHaveBeenCalled();
+        await queue({ mode: 'none' });
+    });
+
+    it('leaves the age of the head block to the passes while a request is followed', async () => {
+        await idle();
+        await queue({ mode: 'none' });
+        h.clock.advance(30);
+        await vi.advanceTimersByTimeAsync(WAKE_MIN_GAP_MS);
+        h.clock.advance(31);
+        await h.relay.alerts.check();
+        expect(h.relay.txManager.health().reasons).toEqual([]);
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+        expect(h.relay.txManager.health().reasons).toEqual([expect.stringMatching(/^head_stale: /)]);
+    });
+
+    it('runs a pass at each alert check while the last one left the relay unready', async () => {
+        h.chain.mineBlocks(1000);
+        h.chain.finalized = h.chain.head.number - 700n;
+        const passes = await idle();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        // One repeats the first pass, which may have seen a wrong answer.
+        expect(passes).toHaveBeenCalledTimes(1);
+        expect(h.relay.txManager.health().reasons).toEqual([expect.stringMatching(/^finality_lag: /)]);
+
+        passes.mockClear();
+        h.chain.finalized = h.chain.head.number;
+        await h.relay.alerts.check();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(passes).toHaveBeenCalledTimes(1);
+        expect(h.relay.txManager.health().ok).toBe(true);
+        await h.relay.alerts.check();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(passes).toHaveBeenCalledTimes(1);
+    });
+
+    // One answer of the first RPC that the next one corrects, as of a lagging or broken node behind a load balancer.
+    describe.each<[string, (block: BlockInfo, tag: 'latest' | 'finalized') => BlockInfo]>([
+        ['an old head block', (block, tag) => (tag === 'latest' ? { ...block, timestamp: block.timestamp - 70n } : block)],
+        ['a lagging finalized block', (block, tag) => (tag === 'finalized' ? { ...block, number: block.number - 700n } : block)],
+        ['a head block far above the chain', (block, tag) => (tag === 'latest' ? { ...block, number: block.number + 300n } : block)],
+    ])('that reads %s once', (_name, wrong) => {
+        let lying: boolean;
+        beforeEach(() => {
+            lying = false;
+            h.chain.mineBlocks(1000, { timestampDelta: 0 });
+            h.chain.finalized = h.chain.head.number;
+            const getBlock = h.chain.getBlock.bind(h.chain);
+            h.chain.getBlock = async (tag) => (lying ? wrong(await getBlock(tag), tag) : getBlock(tag));
+            // A node answers a read at a block it does not have with an error.
+            const readContract = h.chain.readContract.bind(h.chain);
+            h.chain.readContract = async (call) => {
+                if (call.blockNumber !== undefined && call.blockNumber > h.chain.head.number) throw new Error('header not found');
+                return readContract(call);
+            };
+        });
+
+        it('at a readiness check accepts submissions again after the pass that check starts', async () => {
+            const passes = await idle();
+            lying = true;
+            await h.relay.readiness();
+            lying = false;
+            await vi.advanceTimersByTimeAsync(WAKE_MIN_GAP_MS);
+            expect(h.relay.txManager.health().reasons).toEqual([]);
+            await queue({ mode: 'none' });
+            expect(passes).toHaveBeenCalledTimes(1);
+        });
+
+        it('in its last pass accepts submissions again after one more', async () => {
+            const passes = await idle();
+            lying = true;
+            h.relay.txManager.wake();
+            await vi.advanceTimersByTimeAsync(WAKE_MIN_GAP_MS);
+            expect(passes).toHaveBeenCalledTimes(1);
+            lying = false;
+            await vi.advanceTimersByTimeAsync(POLL_MS);
+            expect(passes).toHaveBeenCalledTimes(2);
+            expect(h.relay.txManager.health().reasons).toEqual([]);
+            expect(h.relay.txManager.viewHead()).toBe(h.chain.head.number);
+            await vi.advanceTimersByTimeAsync(HOUR_MS);
+            expect(passes).toHaveBeenCalledTimes(2);
+            await queue({ mode: 'none' });
+        });
+    });
+
+    it('sends a stored request whose wake-up got lost at the next alert check', async () => {
+        await idle();
+        vi.spyOn(h.relay.txManager, 'wake').mockImplementation(() => { throw new Error('lost'); });
+        await queue({ mode: 'none' });
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(h.chain.broadcasts).toHaveLength(0);
+        await h.relay.alerts.check();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.chain.broadcasts).toHaveLength(1);
+    });
+
+    it('deletes settled requests after their retention period at the alert check', async () => {
+        await idle();
+        const prune = vi.spyOn(h.store, 'pruneSettled');
+        timePasses(61);
+        await h.relay.alerts.check();
+        expect(prune).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the gauge of stored requests current when the alert check deletes some', async () => {
+        await idle();
+        vi.spyOn(h.store, 'pruneSettled').mockReturnValue(3);
+        vi.spyOn(h.store, 'countRequests').mockReturnValue(7);
+        timePasses(61);
+        await h.relay.alerts.check();
+        expect(await metric('relay_request_rows')).toBe('7');
+    });
+
+    it('repeats the pass when the database fails right after it', async () => {
+        // The first read of unsettled requests after the pass's last one is that of isIdle.
+        const unsettled = h.store.listUnsettled.bind(h.store);
+        let passDone = false;
+        let failures = 0;
+        const count = h.store.countRequests.bind(h.store);
+        vi.spyOn(h.store, 'countRequests').mockImplementation(() => { passDone = true; return count(); });
+        vi.spyOn(h.store, 'listUnsettled').mockImplementation(() => {
+            if (passDone && failures === 0) {
+                failures += 1;
+                throw new Error('disk I/O error');
+            }
+            return unsettled();
+        });
+        h.relay.txManager.start();
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+        expect(failures).toBe(1);
+        expect(h.relay.txManager.lastTickError).toContain('disk I/O error');
+        const passes = vi.spyOn(h.relay.txManager, 'tick');
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(passes).toHaveBeenCalledTimes(1);
+        expect(h.relay.txManager.lastTickError).toBeUndefined();
+    });
+
+    it('validates submissions at the head the last alert check saw, not at that of the last pass', async () => {
+        await idle();
+        timePasses(3600);
+        h.chain.mineBlocks(50);
+        await h.relay.alerts.check();
+        const seen = h.chain.head.number;
+        expect(h.relay.txManager.viewHead()).toBe(seen);
+    });
+
+    it('keeps running passes while the next nonce is above the chain, until every RPC lets it be lowered', async () => {
+        // E.g. an untracked pending transaction adopted at startup and dropped since.
+        h.store.setNextNonce(3);
+        const second = h.chain.rpcView();
+        let down = true;
+        const nonces = second.getTransactionCount.bind(second);
+        second.getTransactionCount = async (address, tag) => {
+            if (down) throw new Error('down');
+            return nonces(address, tag);
+        };
+        h.chain.rpcClients = () => [h.chain, second];
+        const passes = await idle();
+        await vi.advanceTimersByTimeAsync(5 * POLL_MS);
+        expect(passes).toHaveBeenCalledTimes(5);
+        expect(h.store.getNextNonce()).toBe(3);
+        down = false;
+        await vi.advanceTimersByTimeAsync(POLL_MS);
+        expect(h.store.getNextNonce()).toBe(0);
+        passes.mockClear();
+        await vi.advanceTimersByTimeAsync(HOUR_MS);
+        expect(passes.mock.calls.length).toBeLessThanOrEqual(1);
+    });
+
+    it('takes the balance metric from the alert check; passes do not read the balance', async () => {
+        const reads = vi.spyOn(h.chain, 'getBalance');
+        await idle();
+        expect(reads).not.toHaveBeenCalled();
+        expect(await metric('relay_pol_balance')).toBe('Nan');
+        await h.relay.alerts.check();
+        expect(reads).toHaveBeenCalledTimes(1);
+        expect(await metric('relay_pol_balance')).toBe('100');
+        // An unreadable balance keeps the last one.
+        h.chain.failing.add('getBalance');
+        h.clock.advance(61);
+        await h.relay.alerts.check();
+        expect(await metric('relay_pol_balance')).toBe('100');
     });
 });
 

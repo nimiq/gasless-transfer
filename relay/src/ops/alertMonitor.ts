@@ -34,6 +34,8 @@ export type AlertSend = (text: string) => Promise<void>;
 
 export interface AlertMonitorOptions {
     readonly readiness: () => Promise<ReadinessReport>;
+    /** Called in every check once the readiness report is there (TxManager.checkIdle). A throw is the condition `idle_check`. */
+    readonly onCheck?: (() => void) | undefined;
     readonly metrics: RelayMetrics;
     readonly clock: Clock;
     readonly logger: Logger;
@@ -80,6 +82,7 @@ interface CounterSnapshot {
  *   for gas (`insufficient_funds`). `pol_low` (warning): below the warning level.
  * - `not_ready:<part>` (critical): a readiness check fails (`rpc`, `price`, `token_implementation`, `tx:<reason>`).
  * - `degraded:<part>` (warning): `tx:<reason>`, `token_domain`, `rpc_history`.
+ * - `idle_check` (critical): the transaction manager's work at this check failed (it reads and writes the database).
  * - `transfers_failing` (critical): included-and-reverted relay calls and expired requests within a window. Failed
  *   requests do not count: most of them are refusals that the sender caused.
  * - `http_5xx` (warning): 5xx answers within a window.
@@ -138,7 +141,7 @@ export class AlertMonitor {
     private async run(): Promise<void> {
         const now = monotonicMs(this.options.clock);
         const readiness = await this.fromReadiness();
-        const observations = [...readiness.observations, ...(await this.fromCounters(now))];
+        const observations = [...readiness.observations, ...this.fromIdleCheck(), ...(await this.fromCounters(now))];
         const transitions = this.apply(observations, readiness.unknown, now);
         for (const t of transitions) this.log(t);
         if (!this.options.send) return;
@@ -219,6 +222,17 @@ export class AlertMonitor {
             out.push({ key: 'degraded:rpc_history', severity: 'warning', text: `RPC ${rpcs} does not serve the state of older blocks; decisions that need it wait` });
         }
         return { observations: out, unknown: (key) => (balanceUnknown && BALANCE_KEYS.has(key)) || (polEmpty && key === 'pol_low') };
+    }
+
+    /** Runs `onCheck`. Its failure is a condition of its own and must not keep the others from being posted. */
+    private fromIdleCheck(): Observation[] {
+        try {
+            this.options.onCheck?.();
+            return [];
+        } catch (err) {
+            this.options.logger.error({ err }, 'the transaction manager\'s work at the alert check failed');
+            return [{ key: 'idle_check', severity: 'critical', text: `the relay's work between transfers failed (its database may not be writable): ${short(err)}` }];
+        }
     }
 
     private async fromCounters(now: number): Promise<Observation[]> {

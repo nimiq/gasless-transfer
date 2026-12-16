@@ -113,7 +113,7 @@ export function createMetrics(options: { defaultMetrics?: boolean } = {}): Relay
             buckets: SECONDS_BUCKETS,
             registers,
         }),
-        polBalance: new Gauge({ name: 'relay_pol_balance', help: 'Relay account POL balance', registers }),
+        polBalance: new Gauge({ name: 'relay_pol_balance', help: 'Relay account POL balance at the last readiness check (NaN before the first)', registers }),
         feeRevenueUsd: new Counter({
             name: 'relay_fee_revenue_usd_total',
             help: 'Fees of mined requests in USD (stablecoins at $1)',

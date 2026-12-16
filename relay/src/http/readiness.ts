@@ -1,7 +1,9 @@
-import type { Address } from 'viem';
+import { formatEther, type Address } from 'viem';
 import { monotonicMs, type Clock } from '../clock.js';
+import type { BlockInfo } from '../chain/types.js';
 import type { PriceSource, PriceSourceKind } from '../fees/priceSource.js';
 import { serializeError } from '../logger.js';
+import type { RelayMetrics } from '../metrics.js';
 import type { RelayContext } from '../operations/types.js';
 import type { RpcHistoryReport } from '../ops/rpcHistory.js';
 import type { TokenDomainReport } from '../ops/tokenDomainMonitor.js';
@@ -51,6 +53,8 @@ export interface ReadinessReport {
 export interface TxManagerProbe {
     status(): { recovered: boolean; lastTickAtMs: number | null; lastTickError: string | null; lastPassAgeMs: number | null };
     health?(): { ok: boolean; reasons: readonly string[]; degraded?: readonly string[] | undefined };
+    /** The head block this check read, before health() is asked. Never rejects. */
+    observeHead?(head: BlockInfo): void | Promise<void>;
 }
 
 export interface ReadinessDeps {
@@ -64,6 +68,8 @@ export interface ReadinessDeps {
     readonly tokenDomains?: { status(): TokenDomainReport } | undefined;
     readonly tokenImplementations?: { status(): TokenImplementationReport } | undefined;
     readonly rpcHistory?: { status(): RpcHistoryReport } | undefined;
+    /** The balance read also sets the balance gauge; a failed one leaves it. */
+    readonly metrics?: Pick<RelayMetrics, 'polBalance'> | undefined;
 }
 
 function short(err: unknown): string {
@@ -83,6 +89,7 @@ export async function checkReadiness(deps: ReadinessDeps): Promise<ReadinessRepo
         (async () => {
             try {
                 const [chainId, block] = await Promise.all([ctx.chain.getChainId(), ctx.chain.getBlock('latest')]);
+                if (chainId === ctx.chainId) await deps.txManager?.observeHead?.(block);
                 return { ok: chainId === ctx.chainId, chainId, blockNumber: block.number.toString() };
             } catch (err) {
                 return { ok: false, error: short(err) };
@@ -91,6 +98,7 @@ export async function checkReadiness(deps: ReadinessDeps): Promise<ReadinessRepo
         (async () => {
             try {
                 const wei = await ctx.chain.getBalance(ctx.relay);
+                deps.metrics?.polBalance.set(Number(formatEther(wei)));
                 return { ok: wei >= deps.minBalanceWei, wei: wei.toString(), minimumWei: deps.minBalanceWei.toString() };
             } catch (err) {
                 return { ok: false, minimumWei: deps.minBalanceWei.toString(), error: short(err) };

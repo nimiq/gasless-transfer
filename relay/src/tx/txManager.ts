@@ -223,6 +223,11 @@ const PRUNE_INTERVAL_MS = 60_000;
  */
 const HEAD_STALE_AFTER_SECONDS = 60;
 /**
+ * A head more than one block per second and this many blocks above the last one is doubted (headJumped): Polygon PoS adds
+ * a block about every two seconds. RPCs behind a load balancer differ by a block or two.
+ */
+const HEAD_JUMP_SLACK_BLOCKS = 16n;
+/**
  * A wake-up (see wake) starts a pass no sooner than this long after the previous pass ended (and never later than the
  * poll would): new requests cannot make the passes, and their RPC reads, run back to back.
  */
@@ -385,9 +390,10 @@ export class TxManager {
     private gasBudgetHeld = false;
     /**
      * `lowFunds` and `gasBudgetHeld` as the last pass left them. A pass finds both out again, so health and admission
-     * read these: read in the middle of a pass, the relay would look able to send.
+     * read these: read in the middle of a pass, the relay would look able to send. `staleHead`: whether the head of that
+     * pass was old (see checkIdle).
      */
-    private lastPass = { lowFunds: false, gasBudgetHeld: false };
+    private lastPass = { lowFunds: false, gasBudgetHeld: false, staleHead: false };
     private tickTip: bigint | undefined;
     private tickNonces: Promise<Nonces> | undefined;
     private lastNonces: Nonces | undefined;
@@ -400,8 +406,12 @@ export class TxManager {
     private readonly minSecondsToBroadcast: number;
     /** Head of the running pass. */
     private passHead = 0n;
-    /** Seconds the head of the running pass is behind the relay's clock, if more than HEAD_STALE_AFTER_SECONDS. */
-    private staleHeadSeconds: number | undefined;
+    /** The head last seen (noteHeadAge) if it was more than HEAD_STALE_AFTER_SECONDS behind the relay's clock. */
+    private staleHead: { readonly number: bigint; readonly ageSeconds: number } | undefined;
+    /** No pass is due: the loop runs, and the last pass left nothing to follow on the chain (see isIdle). */
+    private idle = false;
+    /** When a pass became due again after the relay was idle (monotonic clock). */
+    private resumedMonoMs = Number.NEGATIVE_INFINITY;
     /** Passes started (the settlement round-robin counts in passes). */
     private passes = 0;
     /**
@@ -518,6 +528,12 @@ export class TxManager {
     private healthReasons: readonly string[] = [];
     private healthDegraded: readonly string[] = [];
     private lastViewHead: bigint | undefined;
+    /** When `lastViewHead` was read (monotonic clock). */
+    private lastViewHeadMonoMs = 0;
+    /** The last completed pass doubted its head: it was old, finality lagged behind it, or it jumped (headJumped). */
+    private headDoubted = false;
+    /** The last completed pass was the first to doubt its head: another one checks it before the relay is idle. */
+    private recheckHead = false;
     /** Wall-clock time of the last successful pass, for display (status(), the readiness report). */
     lastTickAtMs: number | undefined;
     /** Monotonic time of the last successful pass: its liveness. */
@@ -537,7 +553,7 @@ export class TxManager {
     }
 
     /**
-     * `lastTickAtMs` is the wall-clock time of the last successful pass (for display); `lastPassAgeMs` its age on the
+     * `lastTickAtMs` is the wall-clock time of the last successful pass (for display); `lastPassAgeMs` its age (passAgeMs) on the
      * monotonic clock, which readiness judges.
      */
     status(): {
@@ -558,9 +574,13 @@ export class TxManager {
         };
     }
 
-    /** Age of the last successful pass on the monotonic clock (undefined before the first one). */
+    /**
+     * Age of the last successful pass on the monotonic clock (undefined before the first one), not counting the time in
+     * which none was due.
+     */
     private passAgeMs(): number | undefined {
-        return this.lastPassMonoMs === undefined ? undefined : monotonicMs(this.deps.clock) - this.lastPassMonoMs;
+        if (this.lastPassMonoMs === undefined) return undefined;
+        return this.idle ? 0 : monotonicMs(this.deps.clock) - Math.max(this.lastPassMonoMs, this.resumedMonoMs);
     }
 
     /**
@@ -572,8 +592,9 @@ export class TxManager {
      * the broadcast, for RELAY_STUCK_AFTER_BLOCKS. Degraded (still ready): `backlog`, the oldest queued request that
      * can be sent waited longer than that; `held_at_cap`, requests wait because gas prices are above what their fees
      * cover; `settle_backlog`, more provisional outcomes wait to settle than a pass checks.
-     * The chain-derived entries are those of the last completed pass. The age of that pass is measured on the
-     * monotonic clock, so a step of the wall clock does not change it.
+     * The chain-derived entries are those of the last completed pass; while the relay is idle, `head_stale` is that of the
+     * last readiness check, which also adds `finality_lag` (observeHead). The age of that pass is measured on the monotonic clock, so a step of the wall
+     * clock does not change it.
      */
     health(): TxHealth {
         const reasons: string[] = [];
@@ -589,6 +610,9 @@ export class TxManager {
         if (this.lastPass.gasBudgetHeld || this.deps.store.gasExposureWei() >= this.gasBudgetLimit()) {
             reasons.push('gas_budget: aggregate gas exposure reached its configured ceiling; operator review is required');
         }
+        if (this.staleHead !== undefined) {
+            reasons.push(`head_stale: the head block ${this.staleHead.number} of the relay's RPC is ${this.staleHead.ageSeconds} s old`);
+        }
         reasons.push(...this.healthReasons);
         return { ok: reasons.length === 0, reasons, degraded: this.healthDegraded };
     }
@@ -603,7 +627,7 @@ export class TxManager {
         return this.health().reasons[0];
     }
 
-    /** Head block number of the last completed pass (undefined before the first one). */
+    /** Head block number of the last completed pass, or while the relay is idle of the last readiness check (undefined before the first pass). */
     viewHead(): bigint | undefined {
         return this.lastViewHead;
     }
@@ -755,10 +779,14 @@ export class TxManager {
     }
 
     /**
-     * The loop: one timer at a time, and the earlier one wins. Each pass sets the timer of the next one when it ends;
-     * a wake-up that came first keeps its earlier timer.
+     * The loop: one timer at a time, and the earlier one wins. Each pass sets the timer of the next one when it ends,
+     * unless the relay is idle then (isIdle); a wake-up that came first keeps its earlier timer.
      */
     private schedule(delayMs: number): void {
+        if (this.idle) {
+            this.idle = false;
+            this.resumedMonoMs = monotonicMs(this.deps.clock);
+        }
         const due = performance.now() + delayMs;
         if (this.timer !== undefined) {
             if (due >= this.timerDueMs) return;
@@ -771,10 +799,40 @@ export class TxManager {
                 if (!this.running) return;
                 const woken = this.wakeWanted;
                 this.wakeWanted = false;
-                this.schedule(woken ? this.wakeGapMs() : this.deps.settings.pollIntervalMs);
+                let idle = false;
+                try {
+                    idle = !woken && this.isIdle();
+                } catch (err) {
+                    // The database failed right after the pass: as after a failed pass, the poll repeats it.
+                    this.passFailed(err);
+                }
+                if (!idle) this.schedule(woken ? this.wakeGapMs() : this.deps.settings.pollIntervalMs);
+                // A wake-up between the end of the pass and this line has set the timer already.
+                else this.idle = this.timer === undefined;
                 this.watchHead();
             });
         }, delayMs);
+    }
+
+    /**
+     * Nothing to follow on the chain: the last pass succeeded, no request is queued, in flight or unsettled, and the nonce
+     * range has no gap or filler and does not end above the chain's nonce (a pass may have to lower it, manageNonces).
+     * Only a new request ends that, and it starts a pass (wake). A pass that doubts its head is repeated once first: one
+     * wrong answer of the RPC must not stop admission until the next alert check. Throws when the database fails.
+     */
+    private isIdle(): boolean {
+        const { store } = this.deps;
+        const next = store.getNextNonce();
+        return (
+            this.lastTickError === undefined &&
+            !this.recheckHead &&
+            this.gap === undefined &&
+            this.fillers.size === 0 &&
+            (next === undefined || (this.lastNonces !== undefined && next <= this.lastNonces.latest)) &&
+            store.listByStatus('queued').length === 0 &&
+            store.listByStatus('submitted').length === 0 &&
+            store.listUnsettled().length === 0
+        );
     }
 
     /** One pass of the state machine. Concurrent calls share the running pass (single writer). */
@@ -818,36 +876,101 @@ export class TxManager {
                 // does with an empty queue: health, gauges and pruning must not stop with the oracle.
             }
             this.prune();
-            await this.updateGauges(view);
+            this.updateGauges(view);
             this.lastTickAtMs = this.deps.clock.nowMs();
             this.lastPassMonoMs = monotonicMs(this.deps.clock);
-            this.lastViewHead = head.number;
+            const doubted = this.staleHead !== undefined || this.finalityLagReason(head, view.finalizedTag) !== undefined || this.headJumped(head);
+            this.recheckHead = doubted && !this.headDoubted;
+            this.headDoubted = doubted;
+            this.setViewHead(head);
             this.lastTickError = undefined;
         } catch (err) {
-            this.lastTickError = String(serializeError(err).message ?? 'error');
-            this.deps.metrics.txManagerErrors.inc();
-            this.deps.logger.warn({ err }, 'transaction manager tick failed');
+            this.passFailed(err);
         }
-        this.lastPass = { lowFunds: this.lowFunds, gasBudgetHeld: this.gasBudgetHeld };
+        this.lastPass = { lowFunds: this.lowFunds, gasBudgetHeld: this.gasBudgetHeld, staleHead: this.staleHead !== undefined };
+    }
+
+    private passFailed(err: unknown): void {
+        this.lastTickError = String(serializeError(err).message ?? 'error');
+        this.deps.metrics.txManagerErrors.inc();
+        this.deps.logger.warn({ err }, 'transaction manager tick failed');
     }
 
     /**
-     * Whether the head of this pass is old against the relay's clock (HEAD_STALE_AFTER_SECONDS). While it is, the pass
+     * Whether `head` is old against the relay's clock (HEAD_STALE_AFTER_SECONDS). While it is, a pass
      * sends no queued request (its deadline and its checks would be judged on old state) and the relay is unready
      * (`head_stale`). What is in flight is followed as before.
      */
     private noteHeadAge(head: BlockInfo): void {
         const age = nowSeconds(this.deps.clock) - Number(head.timestamp);
         const stale = age > HEAD_STALE_AFTER_SECONDS ? age : undefined;
-        if (stale !== undefined && this.staleHeadSeconds === undefined) {
+        if (stale !== undefined && this.staleHead === undefined) {
             this.deps.logger.warn(
                 { alert: 'head_stale', head: head.number, ageSeconds: age },
                 'ALERT: the head block of the relay\'s RPC is old (the RPC or the chain stands still); no queued request is sent until it moves. Check the first RPC in RELAY_RPC_URLS',
             );
-        } else if (stale === undefined && this.staleHeadSeconds !== undefined) {
+        } else if (stale === undefined && this.staleHead !== undefined) {
             this.deps.logger.info({ head: head.number }, 'the head block of the relay\'s RPC is current again');
         }
-        this.staleHeadSeconds = stale;
+        this.staleHead = stale === undefined ? undefined : { number: head.number, ageSeconds: stale };
+    }
+
+    /**
+     * A head block that a readiness check read: while the relay is idle, its age counts, and how far the finalized block is
+     * behind it, and submissions are validated at it or later (viewHead). Otherwise the passes judge their own. If the head
+     * is doubted (old, finality lags behind it, or it jumped), a pass starts at once and decides from its own reads, so that
+     * one wrong answer does not stop admission until the next check. A head that jumped is not taken over before that.
+     */
+    async observeHead(head: BlockInfo): Promise<void> {
+        if (!this.idle) return;
+        this.noteHeadAge(head);
+        const jumped = this.headJumped(head);
+        // Also when it is lower, as after a pass: one inflated answer must not stay the bound.
+        if (!jumped) this.setViewHead(head);
+        if (jumped || this.staleHead !== undefined) {
+            this.scheduleSoon();
+            return;
+        }
+        const passes = this.passes;
+        const { finalizedTag } = await this.finality(head);
+        // A pass that started meanwhile judges its own view.
+        if (!this.idle || this.passes !== passes || finalizedTag === undefined) return;
+        this.txm.finalityLag.set(Number(head.number - finalizedTag));
+        const lag = this.finalityLagReason(head, finalizedTag);
+        if (lag === undefined) return;
+        this.healthReasons = [...this.healthReasons.filter((r) => !r.startsWith('finality_lag:')), lag];
+        this.scheduleSoon();
+    }
+
+    private setViewHead(head: BlockInfo): void {
+        this.lastViewHead = head.number;
+        this.lastViewHeadMonoMs = monotonicMs(this.deps.clock);
+    }
+
+    /** Whether `head` is further above the last one (lastViewHead) than the chain can have grown since (HEAD_JUMP_SLACK_BLOCKS). */
+    private headJumped(head: BlockInfo): boolean {
+        if (this.lastViewHead === undefined) return false;
+        const seconds = Math.ceil((monotonicMs(this.deps.clock) - this.lastViewHeadMonoMs) / 1000);
+        return head.number > this.lastViewHead + BigInt(seconds) + HEAD_JUMP_SLACK_BLOCKS;
+    }
+
+    /** The `finality_lag` health entry, if the finalized block is more than RELAY_MAX_FINALITY_LAG_BLOCKS behind `head`. */
+    private finalityLagReason(head: BlockInfo, finalizedTag: bigint | undefined): string | undefined {
+        if (finalizedTag === undefined || head.number - finalizedTag <= BigInt(this.policy.maxFinalityLagBlocks)) return undefined;
+        return `finality_lag: the finalized block is ${head.number - finalizedTag} blocks behind head`;
+    }
+
+    /**
+     * Called with every check of the alert monitor: does what an idle relay would otherwise need passes for. It applies
+     * retention, and starts a pass if the last one left the relay unready (only a pass clears that, and admission refuses
+     * the requests that would start one) or if a stored request did not get its wake-up. Throws when the database fails.
+     */
+    checkIdle(): void {
+        if (!this.running || !this.idle) return;
+        const { lowFunds, gasBudgetHeld, staleHead } = this.lastPass;
+        if (!this.isIdle() || this.healthReasons.length > 0 || lowFunds || gasBudgetHeld || staleHead) this.scheduleSoon();
+        // Last: a failed deletion must not keep the pass from starting.
+        this.prune();
     }
 
     /** min(finalized tag, head − min depth), or head − max(fallback depth, min depth) without the tag. */
@@ -2805,7 +2928,7 @@ export class TxManager {
     private async broadcastQueued(view: TickView): Promise<void> {
         const { store, settings, logger } = this.deps;
         const { head } = view;
-        if (!this.recovered || this.lowFunds || this.staleHeadSeconds !== undefined) return;
+        if (!this.recovered || this.lowFunds || this.staleHead !== undefined) return;
         // No await before this line: runTick relies on it (wakeWanted).
         const queued = store.listByStatus('queued');
         if (queued.length === 0) return;
@@ -3184,12 +3307,13 @@ export class TxManager {
         const deleted = store.pruneSettled(clock.nowMs() - this.policy.requestRetentionMs);
         if (deleted > 0) {
             this.txm.requestsPruned.inc(deleted);
+            this.txm.requestRows.set(store.countRequests());
             logger.info({ deleted }, 'deleted settled requests after the retention period');
         }
     }
 
-    private async updateGauges(view: TickView): Promise<void> {
-        const { ctx, signer, store, metrics } = this.deps;
+    private updateGauges(view: TickView): void {
+        const { store, metrics } = this.deps;
         const { head } = view;
         const submitted = store.listByStatus('submitted');
         const queued = store.listByStatus('queued');
@@ -3212,9 +3336,6 @@ export class TxManager {
 
         const reasons: string[] = [];
         const degraded: string[] = [];
-        if (this.staleHeadSeconds !== undefined) {
-            reasons.push(`head_stale: the head block ${head.number} of the relay's RPC is ${this.staleHeadSeconds} s old`);
-        }
         const stuckAfter = BigInt(this.policy.stuckAfterBlocks);
         const gapAge = this.gap ? head.number - this.gap.sinceBlock : undefined;
         if (this.gap && gapAge !== undefined && gapAge >= BigInt(this.policy.nonceGapBlocks)) {
@@ -3235,9 +3356,8 @@ export class TxManager {
                 `stalled: ${sendable.length} queued and ${moving.length} in-flight requests wait, but no relay transaction was broadcast, sped up or included for ${head.number - this.progressBlock} blocks`,
             );
         }
-        if (view.finalizedTag !== undefined && head.number - view.finalizedTag > BigInt(this.policy.maxFinalityLagBlocks)) {
-            reasons.push(`finality_lag: the finalized block is ${head.number - view.finalizedTag} blocks behind head`);
-        }
+        const finalityLag = this.finalityLagReason(head, view.finalizedTag);
+        if (finalityLag !== undefined) reasons.push(finalityLag);
         let oldest: bigint | undefined;
         for (const r of sendable) {
             const since = this.queuedSince.get(r.id);
@@ -3252,10 +3372,5 @@ export class TxManager {
         if (this.settleBacklog) degraded.push(this.settleBacklog);
         this.healthReasons = reasons;
         this.healthDegraded = degraded;
-        try {
-            metrics.polBalance.set(Number(formatEther(await ctx.chain.getBalance(signer.address))));
-        } catch {
-            // reported by /readyz
-        }
     }
 }
