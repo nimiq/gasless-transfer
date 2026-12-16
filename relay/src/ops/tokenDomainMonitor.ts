@@ -10,6 +10,11 @@ import type { TokenDomainStatus } from '../operations/types.js';
 
 /** Minimum interval between repeated ALERT lines while a mismatch persists (monotonic clock). */
 const ALERT_REPEAT_MS = 300_000;
+/**
+ * While a token's domain differs, or after a failed read, the checks are at most this far apart: one wrong answer must
+ * not refuse its signatures for long, and one failed read must not hide a change for another interval.
+ */
+const RECHECK_MS = 60_000;
 
 interface TokenState {
     readonly symbol: string;
@@ -121,7 +126,10 @@ export class TokenDomainMonitor implements TokenDomainStatus {
         metrics?.tokenDomainMismatch.set({ token: state.symbol }, mismatch ? 1 : 0);
     }
 
-    /** Checks every `intervalMs` (the first check after one interval: startup verification just ran). */
+    /**
+     * Checks every `intervalMs`, and at least every RECHECK_MS while a domain differs or the last check had a failed read
+     * (the first check after one interval: startup verification just ran). 0: off.
+     */
     start(intervalMs: number): void {
         if (this.running || intervalMs <= 0) return;
         this.running = true;
@@ -129,7 +137,7 @@ export class TokenDomainMonitor implements TokenDomainStatus {
             if (!this.running) return;
             this.timer = setTimeout(() => {
                 void this.check().finally(loop);
-            }, intervalMs);
+            }, this.status().ok && this.lastError === null ? intervalMs : Math.min(intervalMs, RECHECK_MS));
         };
         loop();
     }

@@ -28,7 +28,7 @@ const baseEnv = {
 };
 
 describe('listeners, HTTP limits, readiness cache and monitors', () => {
-    it('defaults: internal listener on 127.0.0.1:9464, server limits, 5 s readiness cache, 60 s monitor intervals', () => {
+    it('defaults: internal listener on 127.0.0.1:9464, server limits, 5 s readiness cache, hourly token domain check', () => {
         const c = loadConfig(baseEnv);
         expect(c.ops).toEqual({ host: '127.0.0.1', port: 9464 });
         expect(c.http).toEqual(DEFAULT_HTTP_LIMITS);
@@ -44,7 +44,7 @@ describe('listeners, HTTP limits, readiness cache and monitors', () => {
         // A sender whose request failed for a reason it caused cools down for 600 s.
         expect(c.admission).toEqual({ maxQueued: 100, maxRetainedRequests: 100_000, preflightCooldownMs: 600_000 });
         expect(c.readinessCacheMs).toBe(5000);
-        expect(c.tokenDomainCheckMs).toBe(60_000);
+        expect(c.tokenDomainCheckMs).toBe(3_600_000);
     });
 
     it('parses the overrides, `off` for the internal listener and 0 for the monitor intervals', () => {

@@ -1,5 +1,5 @@
 // Token-domain monitoring, admission, quotes, readiness and metrics.
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { transferOperation } from '../../src/operations/transfer.js';
 import { buildTransfer, CONTRACT, createHarness, USDC, USDT0, type Harness } from '../helpers/harness.js';
 import { OTHER_ADDRESS, OTHER_KEY } from '../helpers/keys.js';
@@ -110,5 +110,21 @@ describe('token domain monitor', () => {
         while (h.relay.tokenDomains.status().ok && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 10));
         expect(h.relay.tokenDomains.status().mismatched).toEqual(['USDT0']);
         await h.relay.tokenDomains.stop();
+    });
+
+    it('repeats a check with a failed read after a minute, not only after the interval', async () => {
+        vi.useFakeTimers();
+        try {
+            h.relay.tokenDomains.start(3_600_000);
+            h.chain.failing.add('read:DOMAIN_SEPARATOR');
+            await vi.advanceTimersByTimeAsync(3_600_000);
+            expect(h.relay.tokenDomains.status().lastError).not.toBeNull();
+            h.chain.failing.clear();
+            h.chain.token(USDT0).domainSeparator = RENAMED;
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(h.relay.tokenDomains.status()).toMatchObject({ mismatched: ['USDT0'], lastError: null });
+        } finally {
+            vi.useRealTimers();
+        }
     });
 });
